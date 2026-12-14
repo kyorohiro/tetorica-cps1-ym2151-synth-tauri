@@ -1,6 +1,6 @@
 {
   "name": "tetorica-cps1-ym2151-synth-tauri",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "license": "BSD-3-Clause",
   "scripts": {
