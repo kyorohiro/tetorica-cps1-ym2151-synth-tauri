@@ -33,7 +33,7 @@ await sleep(0.5);
 opm.keyOff(0);
 ```
 
-The first argument is the zero-based YM2151 channel. For a bank pass a third argument to select a voice by its zero-based position in the file. Loading applies the channel patch and operator mask. Shared LFO and noise settings remain under the Files control above.
+The first argument is the zero-based YM2151 channel. For a bank pass a third argument to select a voice by its zero-based position in the file. You can also load a saved `.fm.json` instrument or a channel preset such as `/presets/ch1.fm.json`. Loading applies the channel patch and operator mask. Subsequent `build()` calls use that mask for scheduled notes. Open `/examples/scheduled-response.js` to play a bass and melody together, edit the CH2 notes, and press Apply. Shared LFO and noise settings remain under the Files control above.
 
 **☰ → Export → Presets (.opm) · ZIP** downloads the channel and saved instrument files as individual OPM voices alongside the original imported OPM banks. Converted voices snapshot the current shared LFO and noise rate. Only a CH8 snapshot enables noise. Cassette continues to store channel and instrument files as JSON.
 
@@ -94,6 +94,12 @@ Importing a supported VGM or VGZ extracts complete samples into editable banks u
 Open **/examples/live-round.js**, select **0_default.rom** and **YM2151 CH4**, then Run. Play the brass part on the keyboard while CH1 plays bass and three MSM6295 voices play drums. Change the bass notes or the snare steps and press Apply. Each named loop picks up its edit on its next cycle.
 
 **/examples/scheduled-response.js** records FM notes and PCM triggers in two audio-thread plans. Both chip clients support `build`, `compile`, `schedule` and `clearSchedule`. A synchronous builder records writes at increasing offsets with `atSeconds` or `atSample` (48 kHz reference by default). Compile returns the ordered register bytes; MSM6295 writes use command port 0. Supply a name when scheduling; omit `repeatSeconds` for one pass. Apply replaces the entry's reservations, and Stop clears both worklet queues. Each chip starts its reservation on its own audio queue.
+
+### CPS-1 hardware timing references
+
+In *Street Fighter II*, the YM2151 timer interrupts the Z80 roughly every 4 ms. The sound driver advances the score on these ticks. The same score supplies FM notes for the YM2151 and drum triggers for the MSM6295, so both parts follow the same beat. [Fabien Sanglard, *Street Fighter II, Sound System internals*](https://fabiensanglard.net/sf2_sound_system/index.html)
+
+The Z80 issues separate bus writes to the two chips. MAME’s historical CPS-1 driver maps the YM2151 register selector and data port to `0xF000` and `0xF001`, and the MSM6295 command port to `0xF002`. [MAME historical CPS-1 driver, sound CPU memory map](https://github.com/mamedev/historic-mame/blob/master/src/mame/drivers/cps1.c)
 
 ### Browser release
 
