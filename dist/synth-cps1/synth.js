@@ -1,3 +1,4 @@
+import {setupSequencer} from './sequencer/panel.js';
 import {arrangeVoiceSections} from './voice-tabs.js';
 import {setupSynthMenu} from '../synth/synth_menu.js';
 import {createYm2151Audio} from '../js/playground_ym2151_audio.js';
@@ -37,6 +38,11 @@ for(const option of Array.from($('codeFile').options).slice(1)){
   if(!response.ok)throw Error('Could not load '+option.value);
   defaults.set(option.value,await response.text());
 }
+const sequences = new Map(await Promise.all(['duet','bass-and-drums','fm-bend'].map(async name => {
+  const response = await fetch(new URL('./sequencer/'+name+'.seq', import.meta.url));
+  if (!response.ok) throw Error('Could not load '+name+'.seq');
+  return ['/sequences/'+name+'.seq', await response.text()];
+})));
 let initialCode=new Map(defaults);
 try{
   const saved=localStorage.getItem('cps1.scripts.v2');
@@ -134,6 +140,9 @@ for (let ch=0;ch<8;ch++) {
   });
 }
 
+function createFmBusEndpoint(bus) {
+  return createYm2151Audio(context, bus, {processorName:'cps1-fm', workletUrl:new URL('./fm-worklet.js',import.meta.url)});
+}
 async function startAudio() {
   if (audio) {await context.resume();return;}
   if (starting) return starting;
@@ -146,7 +155,7 @@ async function startAudio() {
       master.gain.value = Number($('master').value)/100;
       await context.audioWorklet.addModule(new URL('./oki-worklet.js',import.meta.url));
       const buses = {fm:context.createGain(),pcm:context.createGain()};
-      fm = await createYm2151Audio(context,buses.fm,{processorName:'cps1-fm',workletUrl:new URL('./fm-worklet.js',import.meta.url)});
+      fm = await createFmBusEndpoint(buses.fm);
       fm.port.postMessage({fmMutes});
       fm.port.onmessage=({data})=>{
         if(timedReply(data))return;
@@ -268,12 +277,88 @@ const synthView = {source:'fm',performance:'keyboardPanel'};
 let codeView = 'code', lastCodeChip='fm';
 let files;
 let pcmKeyboard=false;
+function sequenceAudio(positions) {
+  let seqFm, seqStarting, seqPcm, seqRom, seqEpoch = 0;
+  return {
+    async prepare() {
+      await startAudio();
+      if (!seqFm) {
+        seqStarting ??= createFmBusEndpoint(audio.buses.fm)
+          .then(endpoint => seqFm = endpoint).finally(() => { seqStarting = null; });
+        await seqStarting;
+      }
+      return seqFm.port;
+    },
+    async prepareOki(rom) {
+      await startAudio();
+      if (!seqPcm) {
+        seqPcm = new AudioWorkletNode(context,'cps1-oki',{numberOfInputs:0,outputChannelCount:[2]});
+        seqPcm.port.onmessage = ({data}) => {
+          if (data.voices && data.epoch === seqEpoch) positions?.(data.voices);
+        };
+        seqPcm.connect(audio.buses.pcm);
+      }
+      if (seqRom !== rom) {
+        seqPcm.port.postMessage({rom,epoch:++seqEpoch});
+        seqRom = rom;
+      }
+      return seqPcm.port;
+    },
+    pause(paused) {
+      seqPcm?.port.postMessage({auditionPaused:paused});
+      seqFm?.port.postMessage({auditionPaused:paused});
+    },
+    stopOki(byte) {
+      if (!seqPcm) return false;
+      seqPcm.port.postMessage({commands:[byte]});
+      return true;
+    },
+    stop() {
+      seqFm?.port.postMessage({method:'allNotesOff'});
+      seqPcm?.port.postMessage({commands:[0x78],epoch:++seqEpoch});
+    }
+  };
+}
+const sequencer = setupSequencer($,sequenceAudio(voices=>sequencer.positions(voices)));
+const codeAudio = sequenceAudio();
+let codePorts;
+function stopCodeSequence() {
+  codePorts = null;
+  codeAudio.pause(false);
+  codeAudio.stop();
+}
+async function handleSequence(id, data) {
+  const {action,request} = data;
+  try {
+    let value;
+    if (action === 'read') value = files.readSequenceFile(data.path,data.kind);
+    else if (action === 'prepare') {
+      const [fm,oki] = await Promise.all([codeAudio.prepare(),codeAudio.prepareOki(data.bank)]);
+      if (id !== runId) return;
+      codePorts = {fm,oki};
+    } else if (action === 'stop') stopCodeSequence();
+    else if (action === 'pause') codeAudio.pause(data.paused);
+    else if (action === 'write' && codePorts) {
+      if (data.writes.length) codePorts.fm.postMessage(data.writes.map(({register,value}) =>
+        ({method:'writeRegister',args:[register,value]})));
+      if (data.commands.length) codePorts.oki.postMessage({commands:data.commands});
+    }
+    if (request && id === runId) worker?.postMessage({sequenceReply:request,value});
+  } catch (error) {
+    if (id !== runId) return;
+    if (request) worker?.postMessage({sequenceReply:request,failure:error.message});
+    else { stopRun(); fail(error); }
+  }
+}
 function renderWorkspace() {
   const synth = main.dataset.mode === 'synth';
+  const sequence = main.dataset.mode === 'sequencer';
+
+  $('seqMode').setAttribute('aria-pressed', String(sequence));
   $('performanceTabs').hidden = !synth;
-  $('sourceTabs').setAttribute('aria-label',synth ? 'Sound chips' : 'Code workspace');
+  $('sourceTabs').setAttribute('aria-label',synth ? 'Sound chips' : sequence ? 'Sequencer workspace' : 'Code workspace');
   $('synthMode').setAttribute('aria-pressed',String(synth));
-  $('codeMode').setAttribute('aria-pressed',String(!synth));
+  $('codeMode').setAttribute('aria-pressed',String(!synth && !sequence));
   for (const tab of tabs) {
     const id = tab.dataset.tab;
     const visible = synth ? id === synthView.source || id === synthView.performance : id === codeView;
@@ -292,34 +377,36 @@ function renderWorkspace() {
   $('keyChannels').hidden=$('fretboardControls').hidden=pcmKeyboard;
   dirty=true;
   panel.setVisible(!$('fm').hidden);
+  if (!$('sequence').hidden) sequencer.open();
   files?.layoutCode();
   syncKeyChannels();
 }
 function changeMode(mode) {
-  if (mode === 'synth') synthView.performance = 'keyboardPanel';
-  if (main.dataset.mode === mode) {renderWorkspace();return;}
   main.dataset.mode = mode;
-  const codeTab = tabs.find(tab=>tab.dataset.tab==='code');
-  const keyboardTab = tabs.find(tab=>tab.dataset.tab==='keyboardPanel');
-  if (mode === 'code') {
-    setFilesOpen(true);
-    $('sourceTabs').prepend(codeTab);
-    $('sourceTabs').append(keyboardTab);
-    if(['fm','pcm'].includes(synthView.source))lastCodeChip=synthView.source;
-    codeView = 'code';
+  const tab = id => tabs.find(button => button.dataset.tab === id);
+  const keyboard = tab('keyboardPanel'), sequence = tab('sequence'), code = tab('code');
+  if (mode === 'synth') {
+    synthView.performance = 'keyboardPanel';
+    $('performanceTabs').append(keyboard,sequence,code);
   } else {
-    $('performanceTabs').append(keyboardTab,codeTab);
+    if (mode === 'code') setFilesOpen(true);
+    if (['fm','pcm'].includes(synthView.source)) lastCodeChip = synthView.source;
+    $('sourceTabs').prepend(sequence);
+    if (mode === 'code') $('sourceTabs').prepend(code);
+    else $('performanceTabs').append(code);
+    $('sourceTabs').append(keyboard);
+    codeView = mode === 'code' ? 'code' : 'sequence';
   }
   renderWorkspace();
 }
+$('seqMode').onclick = () => changeMode('sequencer');
 $('synthMode').onclick = () => changeMode('synth');
 $('codeMode').onclick = () => changeMode('code');
 for (const tab of tabs) tab.onclick = () => {
   const id = tab.dataset.tab;
+  if (main.dataset.mode === 'sequencer' && id === 'code') return changeMode('code');
   if(id==='pcm' || id==='fm')lastCodeChip=id;
-  if (main.dataset.mode === 'code') {
-    codeView=id;
-  }
+  if (main.dataset.mode !== 'synth') codeView=id;
   else if (tab.parentElement === $('performanceTabs')) synthView.performance = id;
   else synthView.source = id;
   renderWorkspace();
@@ -711,6 +798,7 @@ Array.from(pcmKeys).forEach((key,voice)=>{
 });
 refreshFretboard();
 window.addEventListener('keydown',e => {
+  if (!$('sequence').hidden) return;
   if (e.defaultPrevented || e.isComposing || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.target.closest('dialog,.monaco-editor,textarea,input:not([type=range]),select,[contenteditable=true]')) return;
   if(!pcmKeyboard && !e.target.closest('input,[role="tablist"],dialog') && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
@@ -938,6 +1026,7 @@ function timedReply(data){
 function stopRun(keepSettings=false) {
   stopSong(keepSettings);
   $('applyCode').disabled=true;
+  stopCodeSequence();
   runId++; worker?.terminate(); worker = null;
   audio?.fm.port.postMessage({clearTimeline:true});audio?.pcm.port.postMessage({clearTimeline:true});
   for(const id of held.keys())release(id);
@@ -958,6 +1047,7 @@ $('run').onclick = async () => {
     worker.onmessage = ({data}) => {
       if (id !== runId) return;
       try {
+        if(data.sequenceAction){handleSequence(id,data.sequenceAction);return;}
         if(data.timedRequest){
           const port=data.chip==='ym2151'?audio.fm.port:audio.pcm.port;
           port.postMessage({timedRequest:{run:id,seq:data.timedRequest},payload:data.payload});
@@ -991,7 +1081,7 @@ const romCreator=setupSampleRomCreator({
     files.addBank(bank.bytes,bank.names,/\.rom$/i.test(name)?name:name+'.rom');
   }
 });
-files = setupFiles({resetCreator:romCreator.reset,inspector,panel,keyMasks,loadPreset({keyMask=15,...patch}){
+files = setupFiles({sequencer,sequences,onBanksChanged:sequencer.setBanks,resetCreator:romCreator.reset,inspector,panel,keyMasks,loadPreset({keyMask=15,...patch}){
   const ch=panel.getSelectedChannel();
   const before=files.voiceBeforeEdit(ch);
   if(observation){

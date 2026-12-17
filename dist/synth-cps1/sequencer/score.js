@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: BSD-3-Clause
+import {fm425KeyMask, fm425Patch, fm425Route, fm425VolumeWrites, readFm425Table} from './fm-audition.js';
+import {previewOkiPhrase, readOkiInstrumentTable} from './oki-phrase.js';
+import {fmBasePitch, previewFmNote, previewFmPitch} from './fm-note.js';
+import {Cps1Track} from './track.js';
+
+import {readSongHeader, slotOrder} from './song-header.js';
+
+const fmPanAnchors = new Map([[0,0x40], [0x10,0xc0], [0x20,0x80]]);
+
+// Logical score time. The original driver's IRQ cadence and slot order need a ROM trace.
+export class Cps1Score {
+  #tracks;
+  #version;
+  #okiTable;
+  #fmTable;
+  #fmOutputs;
+  #fmVolumes;
+  #heldPitches;
+  #tick;
+  #fault;
+  #limit;
+  #partial;
+  #count;
+  #globalTranspose;
+  #tiedSlots;
+  #openGates;
+
+  static fromBinary(bytes, {version, base = 0, headerAddress = base, maxInstructionsPerTick, okiInstrumentTable, fmInstrumentTable} = {}) {
+    const {tracks} = readSongHeader(bytes, {version, base, headerAddress});
+    return new Cps1Score(tracks.map(({slot, entry}) => ({slot, entry, base, bytes})),
+      {version, maxInstructionsPerTick, okiInstrumentTable, fmInstrumentTable});
+  }
+
+  constructor(tracks, {version, maxInstructionsPerTick = 4096, okiInstrumentTable, fmInstrumentTable} = {}) {
+    if (!Array.isArray(tracks) || !tracks.length) throw TypeError('Expected one or more tracks');
+    if (!Number.isSafeInteger(maxInstructionsPerTick) || maxInstructionsPerTick < 1)
+      throw RangeError('Expected a positive per-tick instruction limit');
+    const bySlot = new Map();
+    for (const {slot, bytes, base = 0, entry = base} of tracks) {
+      if (!slotOrder.includes(slot) || bySlot.has(slot)) throw Error('Invalid or duplicate slot: ' + slot);
+      bySlot.set(slot, new Cps1Track(bytes, {version, base, entry}));
+    }
+    this.#tracks = slotOrder.filter(slot => bySlot.has(slot)).map(slot => [slot, bySlot.get(slot)]);
+    this.#version = version;
+    if (fmInstrumentTable !== undefined) {
+      if (version !== '4.25') throw RangeError('FM instrument table requires driver 4.25');
+      this.#fmTable = readFm425Table(fmInstrumentTable);
+    }
+    if (okiInstrumentTable !== undefined) this.#okiTable = readOkiInstrumentTable(okiInstrumentTable);
+    this.#limit = maxInstructionsPerTick;
+    this.reset();
+  }
+
+  reset() {
+    this.#fmOutputs = new Map();
+    this.#fmVolumes = new Map();
+    this.#heldPitches = new Map();
+    this.#globalTranspose = 0;
+    this.#tiedSlots = new Set();
+    this.#openGates = new Map();
+    this.#tick = null;
+    this.#partial = false;
+    this.#count = 0;
+    this.#fault = null;
+    for (const [, track] of this.#tracks) track.reset();
+  }
+
+  get ended() {
+    return this.#tracks.every(([, track]) => track.ended);
+  }
+
+  getState() {
+    return {
+      tick: this.#tick, ended: this.ended, fault: structuredClone(this.#fault),
+      tracks: Object.fromEntries(this.#tracks.map(([slot, track]) => [slot, track.getState()]))
+    };
+  }
+
+  #beginTick(gateReleases, single) {
+    this.#count = 0;
+    if (this.#tick === null) this.#tick = 0;
+    else {
+      this.#tick++;
+      for (const [slot, track] of this.#tracks) {
+        track.advanceTick();
+        const note = this.#openGates.get(slot);
+        if (note && track.gate === 0) {
+          gateReleases.push({...note, slot, ...(single ? {tick:this.#tick} : {}), write:{register:0x08, value:Number(slot.slice(2)) - 1}});
+          this.#openGates.delete(slot);
+          this.#heldPitches.delete(slot);
+        }
+      }
+    }
+  }
+
+  stepTick() { return this.#advance(false); }
+  stepInstruction() { return this.#advance(true); }
+
+  #advance(single) {
+    if (this.ended || this.#fault) return null;
+    const gateReleases = [];
+    if (!this.#partial) {
+      do {
+        this.#beginTick(gateReleases, single);
+      } while (single && !this.#tracks.some(([,track]) => track.ready));
+    }
+    this.#partial = false;
+    const instructions = [];
+    slots: for (const [slot, track] of this.#tracks) {
+      try {
+        while (track.ready) {
+          if (this.#count >= this.#limit) throw Error('Per-tick instruction limit reached');
+          const row = {slot, ...track.stepInstruction()};
+          if (row.bytes[0] === 0x0a) this.#globalTranspose = row.bytes[1] << 24 >> 24;
+          if (this.#fmTable && row.mnemonic === 'PAN' && slot.startsWith('FM')) {
+            const bits = fmPanAnchors.get(row.bytes[1]);
+            if (bits === undefined) row.fmPreview = {reason:'Unverified pan value'};
+            else {
+              this.#fmOutputs.set(slot, bits);
+              const record = this.#fmTable[track.getState().instrument];
+              if (record) row.fmPreview = {writes:[fm425Route(Number(slot.slice(2))-1, record, bits)]};
+            }
+          }
+          if (this.#fmTable && row.mnemonic === 'VOL' && slot.startsWith('FM')) {
+            const volume = row.bytes[1];
+            if (volume > 127) row.fmPreview = {reason:'Unverified FM volume'};
+            else {
+              this.#fmVolumes.set(slot, volume);
+              const record = this.#fmTable[track.getState().instrument];
+              if (record) row.fmPreview = {writes:fm425VolumeWrites(Number(slot.slice(2))-1,record,volume)};
+            }
+          }
+          if (this.#fmTable && row.mnemonic === 'INSTR' && slot.startsWith('FM')) {
+            const record = this.#fmTable[row.bytes[1]];
+            if (record) row.fmPatch = fm425Patch(Number(slot.slice(2))-1, record, this.#fmOutputs.get(slot), this.#fmVolumes.get(slot));
+          }
+          if (row.mnemonic === 'BEND' && this.#version === '4.25' && this.#heldPitches.has(slot))
+            row.fmPreview = previewFmPitch(Number(slot.slice(2))-1, this.#heldPitches.get(slot), row.bytes[1]);
+          if (row.mnemonic === 'NOTE' && slot.startsWith('FM')) {
+            const state = track.getState();
+            const record = this.#fmTable?.[state.instrument];
+            const keyMask = record ? fm425KeyMask(record) : 15;
+            const transposeByte = record?.[0] ?? 0;
+            const instrumentTranspose = transposeByte < 128 ? transposeByte : transposeByte - 256;
+            const transpose = this.#globalTranspose + instrumentTranspose;
+            row.fmPreview = previewFmNote(Number(slot.slice(2)) - 1, state,
+              transpose, this.#tiedSlots.has(slot), keyMask, this.#version === '4.25');
+            if (row.fmPreview.writes && keyMask) this.#heldPitches.set(slot,fmBasePitch(state,transpose));
+            else this.#heldPitches.delete(slot);
+            if (row.fmPreview.writes && !keyMask) this.#openGates.delete(slot);
+            else if (row.fmPreview.writes && state.gate > 0)
+              this.#openGates.set(slot, {notePc:row.pc, noteTick:this.#tick});
+            if (state.noteFlags & 0x40) this.#tiedSlots.add(slot);
+            else this.#tiedSlots.delete(slot);
+          }
+          if (row.mnemonic === 'NOTE' && slot.startsWith('OKI'))
+            row.okiPreview = previewOkiPhrase(this.#version, track.getState(), this.#okiTable);
+          instructions.push(row);
+          this.#count++;
+          if (single) {
+            this.#partial = this.#tracks.some(([,next]) => next.ready);
+            break slots;
+          }
+        }
+      } catch (error) {
+        this.#fault = {slot, pc: track.getState().pc, message: error.message};
+        break;
+      }
+    }
+    return {tick: this.#tick, tickComplete: !this.#partial, instructions, gateReleases, fault: structuredClone(this.#fault)};
+  }
+}
