@@ -8,8 +8,8 @@
 <summary id="synthMenuButton" aria-label="Menu" title="Menu" aria-expanded="false" aria-controls="synthMenuPanel">☰</summary>
 <div id="synthMenuPanel" class="synth-menu-panel">
 <h2>New</h2><button id="newCassette" data-close-synth-menu>Cassette · ZIP</button>
-<h2>Import</h2><button id="chooseOpm" data-close-synth-menu>FM voice (.fm.json / .opm)…</button><input id="importOpm" type="file" accept=".fm.json,.opm" hidden><button id="chooseVgm" data-close-synth-menu>VGM / VGZ…</button><button id="chooseCassette" data-close-synth-menu>Cassette…</button>
-<h2>Export</h2><button id="exportPresets" data-close-synth-menu>Presets (.opm) · ZIP</button><button id="exportCassette" data-close-synth-menu>Cassette · ZIP</button>
+<h2>Import</h2><button id="chooseOpm" data-close-synth-menu>FM voice (.fm.json / .opm)…</button><input id="importOpm" type="file" accept=".fm.json,.opm" hidden><button id="chooseVgm" data-close-synth-menu>VGM / VGZ…</button><button id="chooseSeqBinary" data-close-synth-menu>CPS1 Sequence Binary…</button><button id="chooseCassette" data-close-synth-menu>Cassette…</button>
+<h2>Export</h2><button id="exportSequence" data-close-synth-menu>Sequence Binary…</button><button id="exportTrace" data-close-synth-menu>Sequence + Register Trace…</button><button id="exportPresets" data-close-synth-menu>Presets (.opm) · ZIP</button><button id="exportCassette" data-close-synth-menu>Cassette · ZIP</button>
 </div></details><input id="vgmFile" type="file" accept=".vgm,.vgz" hidden><input type="file" id="importCassette" aria-label="Import Cassette" accept=".zip" hidden><img src="../tetorica_cps1_synth.webp" alt="" width="80" height="80"><div><a href="https://kyorohiro.github.io/hello_ymfm_wasm/">← Tetorica</a><h1>Tetorica CPS1 Synth</h1></div><div class="workspace-actions"><button id="filesToggle" disabled aria-expanded="false" aria-controls="files">Files</button><div class="mode-switch" role="group" aria-label="Workspace mode"><button id="synthMode" aria-pressed="true">Synth</button><button id="seqMode" aria-pressed="false">Sequencer</button><button id="codeMode" aria-pressed="false">Code</button></div></div></header>
 <section id="referenceSong" aria-label="VGM reference playback" hidden>
 <div class="bar"><label>VGM <select id="songs" disabled></select></label><button id="playSong" disabled>Play</button><button id="pauseSong" disabled>Pause</button><button id="stopSong" disabled>Stop</button><output id="songTime"></output></div>
@@ -26,6 +26,28 @@
 <dialog id="fileNameDialog" aria-labelledby="fileNameTitle"><form method="dialog">
 <h3 id="fileNameTitle"></h3><label>Name <input id="fileName" required autocomplete="off"></label>
 <div class="file-tools"><button type="submit" value="save">Save</button><button type="button" id="fileNameCancel">Cancel</button></div>
+</form></dialog>
+<dialog id="seqExport" aria-labelledby="seqExportTitle">
+<form id="seqExportForm">
+<h3 id="seqExportTitle">Export sequence</h3>
+<output id="seqExportPath"></output>
+<div id="seqTraceOptions">
+<label>Ticks from start <input id="seqTicks" type="number" min="1" max="4096" required value="256"></label>
+<p>Recalculate preview writes from tick 0 up to END or the tick limit. Includes sequence.bin, trace.json and config.json. Bank files stay local.</p>
+</div>
+<output id="seqExportError" role="alert"></output>
+<div class="bar"><button type="button" id="seqExportCancel">Cancel</button><button type="submit">Export</button></div>
+</form></dialog>
+<dialog id="seqImport" aria-labelledby="seqImportTitle">
+<form id="seqImportForm">
+<h3 id="seqImportTitle">Import CPS1 Sequence Binary</h3>
+<input type="file" required id="seqBinary" aria-label="Sequence binary">
+<label>Driver <select id="seqImportVersion"></select></label>
+<label>Base address (hex) <input id="seqBase" required value="$4000" size="7"></label>
+<label>Header address (hex) <input id="seqHeader" required value="$4000" size="7"></label>
+<small>One mapped Z80 window · up to 64 KiB. Opens read-only without playback.</small>
+<output id="seqImportError" role="alert"></output>
+<div class="bar"><button type="button" id="seqCancel">Cancel</button><button type="submit">Import</button></div>
 </form></dialog>
 <div id="workbench">
 <nav id="sourceTabs" aria-label="Sound chips"><button data-tab="fm">YM2151</button><button data-tab="pcm">MSM6295</button><button data-tab="rom-creator">ROM Creator</button><button data-tab="mixer">Mixer</button><button data-tab="setting">Setting</button></nav>
@@ -78,27 +100,43 @@
 <section id="sequence" aria-label="CPS1 V2 Sequencer" hidden>
 <small class="seq-origin">Based on analysis of <strong>CAPCOM’s CPS-1 V2 sequencer</strong></small>
 <div class="bar"><select id="seqFile" aria-label="Sequence file"></select><button data-tree-action="sequence">New sequence…</button><label>Driver <select id="seqVersion"><option>2.00</option><option>3.50</option><option selected>4.25</option><option>5.00</option><option>5.02</option></select></label>
-<label id="seqFmBank">FM instrument table <select id="seqFmTable"><option value="demo">Sine / FM pair (example)</option><option value="load">Load binary…</option></select></label><input hidden type="file" id="seqFmFile">
+<label id="seqFmBank">FM instrument table <select id="seqFmTable"><option value="demo">Sine / FM pair (example)</option><option value="vibrato">Vibrato (example)</option><option value="tremolo">Tremolo (example)</option><option value="load">Load binary…</option></select></label><input hidden type="file" id="seqFmFile">
 <label id="seqOkiBank">OKI instrument table <select id="seqOkiTable"><option value="duet">Duet (example)</option><option value="none">None</option><option value="load">Load binary…</option></select></label><input hidden type="file" id="seqOkiFile">
 <label>OKI sample bank <select id="seqSampleBank"><option value="">Duet (example)</option></select></label>
-<label>OKI audition voice <select id="seqOkiVoice"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
-<label>Attenuation <select id="seqOkiAtt"></select></label><button id="seqOkiStop">Stop selected voice</button>
+<label id="seqDriverChoice"><input type="checkbox" id="seqDriverOki"> Driver slots</label>
+<label><span id="seqVoiceLabel">OKI audition voice</span> <select id="seqOkiVoice"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+<label><span id="seqAttLabel">Attenuation</span> <select id="seqOkiAtt"></select></label><button id="seqOkiStop">Stop selected voice</button>
+<span id="seqEffects" hidden>
+<label>Effect sample <select id="seqPhrase"></select></label>
+<label>Priority <input type="number" min="0" max="255" value="1" id="seqPriority"></label>
+<label><input type="checkbox" id="seqLoop"> Loop</label>
+<button id="seqTrigger">Trigger</button> <button id="seqStopEffects">Stop effects</button>
+<small id="seqOwners"></small></span>
 <button id="seqPlay" disabled>Play</button><button id="seqPause" disabled>Pause</button><button id="seqReset">Stop</button><button id="seqStep" disabled>Step tick</button><button id="seqInstruction" disabled>Step instruction</button><small>Audition clock · 62.5 Hz</small><output id="seqStatus" role="status"></output></div>
+<div id="seqFade" class="bar" role="group" aria-label="SF2CE music fade" hidden>
+<label>Fade speed <input type="range" min="1" max="255" value="255" id="seqFadeSpeed"></label><output for="seqFadeSpeed" id="seqFadeValue">255</output>
+<button id="seqFadeIn" disabled>Fade in</button><button id="seqFadeOut" disabled>Fade out</button><button id="seqFadeClear" disabled>Clear fade</button>
+<span id="seqFadeState" title="Driver attenuation for subsequent notes. Higher values are quieter."></span>
+</div>
 <div class="voice-tabs bar" id="seqViews" aria-label="Sequence view" role="group">
 <button aria-controls="seqSource" aria-pressed="true">Editor</button><button aria-controls="seqListing" aria-pressed="false">Disassembly</button><button aria-controls="seqHex" aria-pressed="false">Hex</button></div>
+<div id="seqLocation" hidden><label>Follow <select id="seqFollow"></select></label> <span id="seqPc"></span> <small id="seqMapping"></small></div>
 <div id="seqSource"><textarea id="seqText" aria-label="Sequence source" spellcheck="false" disabled></textarea><div id="seqEditor" hidden></div></div>
 <pre hidden id="seqListing"></pre><div id="seqHex" hidden><pre></pre></div>
 <div class="voice-tabs bar" id="seqMonitors" role="group" aria-label="Sequence monitor">
 <button aria-controls="seqTracks" aria-pressed="true">Track</button><button aria-controls="seqFmMonitor" aria-pressed="false">YM2151</button><button aria-controls="seqPcmMonitor" aria-pressed="false">MSM6295</button><button aria-controls="seqWrites" aria-pressed="false">Register</button></div>
-<div id="seqTracks" class="seq-monitor">
+<div id="seqTracks"><div class="seq-monitor">
 <table aria-label="Track monitor"><thead><tr><th>Track</th><th>State</th><th>Next PC</th><th>Wait</th><th>Gate</th><th>Loop slot / remaining</th></tr></thead><tbody></tbody></table></div>
+<details id="seqState"><summary>Track state · <span id="seqSlot">—</span></summary>
+<dl id="seqFields"></dl><div id="seqSkipped"></div></details></div>
 <div class="seq-monitor" id="seqFmMonitor" hidden>
-<table aria-label="YM2151 · FM channels"><thead><tr><th>CH</th><th>Gate</th><th>INSTR</th><th>KC / KF</th><th>VOL</th><th>Pan</th><th>Alg</th><th>TL · OP1 / 2 / 3 / 4</th></tr></thead><tbody></tbody></table></div>
+<small id="seqLfo"></small>
+<table aria-label="YM2151 · FM channels"><thead><tr><th>CH</th><th>Gate</th><th>INSTR</th><th>KC / KF</th><th>VOL</th><th>Pan</th><th>Alg</th><th>PMS / AMS</th><th>AM · OP</th><th>TL · OP1 / 2 / 3 / 4</th></tr></thead><tbody></tbody></table></div>
 <div class="seq-monitor" id="seqPcmMonitor" hidden>
 <table aria-label="MSM6295 · ADPCM voices"><thead><tr><th>Voice</th><th>State</th><th>Phrase</th><th>Attenuation</th><th>Position / samples</th></tr></thead><tbody></tbody></table></div>
 <div class="seq-monitor" id="seqWrites" hidden>
 <table aria-label="Register writes · last 64 events"><thead><tr><th>Tick</th><th>Track</th><th>Line</th><th>YM2151 register ← value / MSM6295 bytes</th></tr></thead><tbody></tbody></table></div>
-<div id="seqEvents"><table id="seqTrace"><caption>Events this step</caption><thead><tr><th>Track</th><th>PC</th><th>Line</th><th>Event</th><th>Bytes</th><th>Chip preview</th></tr></thead><tbody></tbody></table></div>
+<div id="seqEvents"><table id="seqTrace"><caption>Events this step</caption><thead><tr><th>Track</th><th>PC</th><th>Line</th><th>Event</th><th>Bytes</th><th>Chip writes / reason</th></tr></thead><tbody></tbody></table></div>
 </section>
 <section id="code" hidden>
 <div class="code-toolbar">

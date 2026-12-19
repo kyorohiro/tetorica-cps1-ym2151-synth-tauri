@@ -1,4 +1,4 @@
-import {createChipTimeline} from './timed-audio.js';
+import {SequenceQueue,createChipTimeline,sf2ceElapsed,sf2ceLoopTiming,sf2cePeriod,sf2cePoll} from './timed-audio.js';
 import {writePerformanceCommand} from './pcm-performance.js';
 import {Oki6295AudioEngine} from '../js/okim6295audioengine.js';
 
@@ -6,6 +6,15 @@ class OkiProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.chip = new Oki6295AudioEngine({clock:0x80000000 + 1000000, outputSampleRate:sampleRate});
+    this.scan=[];
+    this.queued=[];
+    this.cooldown=0;
+    this.resumed=0;
+    this.loops=[];
+    this.pendingTicks=[];
+    this.restarts=[];
+    this.sequence=new SequenceQueue();
+    this.applyBatch=data=>this.receiveBatch(data);
     this.gates=new Map();
     this.commands=[];
     this.timeline=createChipTimeline('msm6295',(_r,v,owner)=>{
@@ -21,30 +30,68 @@ class OkiProcessor extends AudioWorkletProcessor {
       }
     },this.port);
     this.port.onmessage = ({data}) => {
-      if ('epoch' in data) {
-        this.epoch = data.epoch;
-        if (!data.rom) this.chip.reset();
-      }
-      if ('auditionPaused' in data) {
-        this.auditionPaused = data.auditionPaused;
-        if (this.auditionPaused) this.report(true);
-        return;
-      }
-      if(this.timeline.receive(data)){if(data.clearTimeline)this.chip.pending=-1;return;}
-      if (data.rom) {
-        if (!data.extended) this.chip.reset();
-        this.chip.loadOki6295Rom(data.rom);
-      } else if (data.voiceMutes) {
-        data.voiceMutes.forEach((muted,i) => this.chip.setVoiceMuted(i,muted));
-      } else if('codeAttenuation' in data || 'codeSamples' in data){
-        if('codeAttenuation' in data)this.codeAttenuation=data.codeAttenuation;
-        if('codeSamples' in data)this.codeSamples=data.codeSamples;
-      } else if(data.code){
-        const commands=data.commands.map(byte=>this.command(byte,true));
-        this.port.postMessage({commands});
-      } else for(const byte of data.commands)this.command(byte,false);
-      this.report(true);
+      if(!this.sequence.receive(data,this.auditionPaused,this.applyBatch))this.receiveBatch(data);
     };
+  }
+  receiveBatch(data) {
+    if ('epoch' in data) {
+      this.epoch = data.epoch;
+      this.ticket = undefined;
+      this.queued.length=0;
+      this.restarts.length=0;
+      this.setLoops([]);
+      if (!data.rom) this.chip.reset();
+    }
+    if ('auditionPaused' in data) {
+      this.auditionPaused = data.auditionPaused;
+      if (this.auditionPaused) this.report(true);
+      return;
+    }
+    if(this.timeline.receive(data)){if(data.clearTimeline)this.chip.pending=-1;return;}
+    if (data.commands) {
+      this.ticket=data.ticket;
+      this.setLoops(data.loops ?? []);
+    }
+    if (data.rom) {
+      if (!data.extended) this.chip.reset();
+      this.chip.loadOki6295Rom(data.rom);
+    } else if (data.voiceMutes) {
+      data.voiceMutes.forEach((muted,i) => this.chip.setVoiceMuted(i,muted));
+    } else if('codeAttenuation' in data || 'codeSamples' in data){
+      if('codeAttenuation' in data)this.codeAttenuation=data.codeAttenuation;
+      if('codeSamples' in data)this.codeSamples=data.codeSamples;
+    } else if(data.code){
+      const commands=data.commands.map(byte=>this.command(byte,true));
+      this.port.postMessage({commands});
+    } else this.writeBatch(data.commands,data.retries);
+    this.report(true);
+  }
+  writeBatch(commands,retries=[]) {
+    if(!this.queued.length && !retries.length) {
+      for(const byte of commands)this.command(byte,false);
+      return;
+    }
+    // Driver batches contain whole select/trigger pairs or single stops.
+    // Keep later voices behind the preceding retry in dispatch order.
+    let clocks=0, retry=0, targets=0;
+    const events=[];
+    for(let i=0;i<commands.length;) {
+      if(retries[retry]?.offset===i)clocks+=retries[retry++].clocks;
+      const select=commands[i++];
+      const trigger=select&128 ? commands[i++] : undefined;
+      const mask=trigger===undefined ? (select>>3)&15 : trigger>>4;
+      targets|=mask;
+      if(clocks) {
+        const elapsed=sf2ceElapsed(clocks,commands,retries[0]?.phase);
+        events.push({select,trigger,mask,delay:Math.round(sampleRate*elapsed/3579545)});
+      }
+      else {
+        this.command(select,false);
+        if(trigger!==undefined)this.command(trigger,false);
+      }
+    }
+    // A later stop or replacement supersedes only the affected slot.
+    this.queued=this.queued.filter(e=>!(targets&e.mask)).concat(events).sort((a,b)=>a.delay-b.delay);
   }
   command(byte,code,owner){
     const before=this.chip.readStatus();
@@ -58,6 +105,115 @@ class OkiProcessor extends AudioWorkletProcessor {
     }
     return result;
   }
+  setLoops(loops) {
+    // SF2CE uses timer A ($C8:0), 1941 timer B ($F5).
+    this.retryLoops=loops[0]?.commands.length===4;
+    this.pollFrames=sampleRate*(this.retryLoops ? sf2cePeriod : 11*1024)/3579545;
+    if (!this.loops.length) {
+      this.untilPoll=this.pollFrames;
+      // Approximate the first command phase from the two probes:
+      // music tick ($D000 mod 4 = 0) or standalone effect ($D000=$79).
+      this.loopPhase=loops[0]?.music ? 0 : 1;
+      this.pollLate=0;
+      this.lastLoopTick=null;
+    }
+    this.scan=this.scan.filter(event=>loops.some(g=>
+      g.voice===event.group.voice && g.revision===event.group.revision));
+    for(const group of loops) {
+      const old=this.loops.find(g=>g.voice===group.voice);
+      if(old?.revision!==group.revision) {
+        this.armed &= ~(1<<(group.voice-1));
+        this.resumed &= ~(1<<(group.voice-1));
+        if(this.retryLoops)this.cooldown |= 1<<(group.voice-1);
+      }
+    }
+    // Live score updates can arrive in bursts after a page stall. Queue
+    // timing only, never a request to replay an old effect or sample.
+    const pending=this.pendingTicks;
+    if(!loops[0]?.liveTick || loops.length!==this.loops.length ||
+       loops.some((g,i)=>g.voice!==this.loops[i].voice || g.revision!==this.loops[i].revision))
+      pending.length=0;
+    if(loops[0]?.liveTick) {
+      const tick=loops[0].music.tick;
+      if(pending.length && pending[pending.length-1][0].music.tick===tick)pending.pop();
+      if(tick!==this.lastLoopTick)pending.push(loops);
+      // At most four music updates (~64 ms). Prefer recent work after
+      // longer stalls rather than allowing latency to grow indefinitely.
+      if(pending.length>4)pending.shift();
+    }
+    this.loops=loops;
+    this.loopMask=loops.reduce((mask,g)=>mask|(1<<(g.voice-1)),0);
+    this.cooldown &= this.loopMask;
+    this.resumed &= this.loopMask;
+    // Keep completed starts for the forced report on a new command batch.
+    // An epoch change above discards reports belonging to the old song.
+  }
+  scheduleScan() {
+    let idle=this.loopMask & ~this.chip.readStatus() & ~this.cooldown;
+    // A long FM update can leave an earlier trigger or retry in flight.
+    for(const event of this.scan)idle &= ~(1<<(event.group.voice-1));
+    this.cooldown=0;
+    if(this.retryLoops)this.loopPhase=(this.loopPhase+1)&3;
+    const timing=(!this.loopPhase && this.pendingTicks.shift()) || this.loops;
+    const tick=timing[0]?.music?.tick;
+    const fresh=tick!=null && tick!==this.lastLoopTick;
+    if(!this.loopPhase)this.lastLoopTick=tick;
+    let precedingStarts=0;
+    for(const [i,group] of this.loops.entries()) {
+      if(!(idle & (1<<(group.voice-1))))continue;
+      const {clocks,retry}=this.retryLoops
+        ? sf2ceLoopTiming(timing[i],precedingStarts,this.loopPhase,this.loopMask,fresh,this.pollLate)
+        : {clocks:200};
+      precedingStarts++;
+      this.scan.push({group,delay:Math.round(sampleRate*clocks/3579545),retry:false});
+      if(this.retryLoops)this.scan.push({group,delay:Math.round(sampleRate*(clocks+retry)/3579545),retry:true});
+    }
+    if(this.retryLoops) {
+      const poll=sf2cePoll(timing[0],this.loopPhase,this.loopMask,precedingStarts,fresh,this.pollLate);
+      this.pollLate=poll.late;
+      this.pollFrames=sampleRate*poll.interval/3579545;
+    }
+    // Heavy music updates may outlast the next poll.
+    if(precedingStarts)this.scan.sort((a,b)=>a.delay-b.delay);
+  }
+  sendLoopPair({group,retry}) {
+    const bit=1<<(group.voice-1);
+    const at=retry ? 2 : 0;
+    this.command(group.commands[at],false);
+    this.command(group.commands[at+1],false);
+    if(!retry) {
+      if(this.retryLoops)this.cooldown |= bit;
+      if(group.handoff && !(this.resumed & bit)) {
+        this.resumed |= bit;
+        this.notifyHandoff=true;
+      }
+    }
+    if(retry || !this.retryLoops)this.restarts.push(group);
+  }
+  renderTimed(offset,n,left,right) {
+    while(n>0) {
+      const step=Math.min(n,this.loops.length ? Math.ceil(this.untilPoll) : n,
+        this.scan[0]?.delay ?? n,this.queued[0]?.delay ?? n);
+      const pcm=this.chip.processFrames(step);
+      left.set(pcm.left,offset);
+      right.set(pcm.right,offset);
+      offset+=step;
+      n-=step;
+      if(this.loops.length)this.untilPoll-=step;
+      for(const event of this.queued)event.delay-=step;
+      while(this.queued[0]?.delay===0) {
+        const {select,trigger}=this.queued.shift();
+        this.command(select,false);
+        if(trigger!==undefined)this.command(trigger,false);
+      }
+      for(const event of this.scan)event.delay-=step;
+      while(this.scan[0]?.delay===0)this.sendLoopPair(this.scan.shift());
+      if(this.loops.length && this.untilPoll<=0) {
+        this.scheduleScan();
+        this.untilPoll+=this.pollFrames;
+      }
+    }
+  }
   report(afterCommand=false) {
     const status = this.chip.readStatus();
     if (this.epoch !== undefined && (afterCommand || status !== this.status ||
@@ -65,7 +221,9 @@ class OkiProcessor extends AudioWorkletProcessor {
       this.nextReport = currentFrame + sampleRate / 20;
       const voices = this.chip.voices.map(({playing,sample,attenuation,cursor,count}) =>
         ({playing,sample,attenuation,cursor,count}));
-      this.port.postMessage({epoch:this.epoch,voices});
+      const local=this.loopMask || this.restarts.length ? {mask:this.loopMask,resumed:this.resumed,restarts:this.restarts} : undefined;
+      this.port.postMessage({epoch:this.epoch,voices,ticket:this.ticket,local});
+      this.restarts.length=0;
     }
     if (status !== this.status || (afterCommand && this.chip.voices.some((v,i)=>v.sample!==this.samples?.[i]))) {
       this.status = status;
@@ -76,12 +234,18 @@ class OkiProcessor extends AudioWorkletProcessor {
   process(inputs,outputs) {
     if(this.auditionPaused)return true;
     const [left,right] = outputs[0];
-    this.timeline.render(left.length,(offset,n)=>{
+    const render=(offset,n)=>{
+      if(this.loops.length || this.queued.length)return this.renderTimed(offset,n,left,right);
       const pcm=this.chip.processFrames(n);
       left.set(pcm.left,offset);right.set(pcm.right,offset);
+    };
+    this.timeline.render(left.length,(offset,n)=>{
+      if(!this.sequence.pending.length)return render(offset,n);
+      this.sequence.render(offset,n,this.applyBatch,render);
     });
     if(this.commands.length){this.port.postMessage({commands:this.commands});this.commands.length=0;}
-    this.report();
+    this.report(this.notifyHandoff);
+    this.notifyHandoff=false;
     return true;
   }
 }

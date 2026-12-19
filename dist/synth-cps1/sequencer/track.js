@@ -3,9 +3,9 @@ import {decodeInstruction} from './disassembler.js';
 import {usesRelativeBranches} from './encoding.js';
 
 // Logical score ticks, derived from the duration tables documented in OPCODES.md.
-function durationTicks(selector, flags) {
-  if (flags & 0x10) return selector === 1 || selector === 7 ? 0 : 9 << (selector - 2);
-  return ((flags & 0x20) ? 2 : 3) << (selector - 1);
+function durationTicks(selector, table) {
+  if (table === 2) return selector === 1 || selector === 7 ? 0 : 9 << (selector - 2);
+  return (table === 0 ? 2 : 3) << (selector - 1);
 }
 
 // Operand latches for inspection. Hardware side effects are a separate stage.
@@ -22,8 +22,10 @@ export class Cps1Track {
   #relative;
   #version;
   #state;
+  #oki;
+  #okiDriver;
 
-  constructor(input, {version, base = 0, entry = base} = {}) {
+  constructor(input, {version, base = 0, entry = base, slot = 'FM1'} = {}) {
     if (!(input instanceof Uint8Array)) throw TypeError('Expected track bytes');
     if (!Number.isInteger(base) || base < 0 || base > 65535 || base + input.length > 65536)
       throw RangeError('Track slice must fit in the 16-bit address space');
@@ -31,6 +33,8 @@ export class Cps1Track {
         (entry !== base && entry >= base + input.length))
       throw RangeError('Track entry outside supplied bytes');
     this.#entry = entry;
+    this.#oki = slot.startsWith('OKI');
+    this.#okiDriver = this.#oki && (version === '2.00' || version === '4.25');
     this.#version = version;
     this.#relative = usesRelativeBranches(version);
     this.#base = base;
@@ -40,11 +44,13 @@ export class Cps1Track {
 
   reset() {
     this.#state = {
-      pc: this.#entry, tick: 0, wait: 0, gate: 0, gateFactor: 255, noteFlags: 0,
+      pc: this.#entry, tick: 0, wait: 0, gate: 0, noteFlags: 0,
+      gateFactor: this.#okiDriver ? null : (this.#version === '2.00' || this.#version === '4.25') ? 0 : 255,
+      ...(this.#okiDriver && {okiOctave:null,okiPan:0}),
       noteCode: null, loops: [null, null, null, null], ended: false,
       tempoRaw: null, instrument: null, volume: null, pan: null,
       globalTransposeRaw: null, transposeRaw: null, bendRaw: null,
-      portamentoRate: null, masterVolume: null
+      portamentoRate: null, masterVolume: null, tlBias: this.#version === '4.25' && !this.#oki ? 127 : null
     };
   }
 
@@ -55,7 +61,9 @@ export class Cps1Track {
   get ready() { return !this.ended && this.#state.wait === 0; }
 
   getState() {
-    return structuredClone(this.#state);
+    const state = structuredClone(this.#state);
+    if (this.#okiDriver) state.okiTiePending = !!(state.noteFlags & 0x80);
+    return state;
   }
 
   // Advance one elapsed score tick while waiting. Do not fetch a new instruction.
@@ -75,15 +83,34 @@ export class Cps1Track {
     const fault = message => Error('CPS1 ' + this.#version + ' at $' +
       state.pc.toString(16).padStart(4, '0') + ': ' + message);
     if (offset < 0 || offset >= this.#input.length) throw fault('PC outside track slice');
-    const row = decodeInstruction(this.#input, offset, this.#base, this.#relative);
+    const row = decodeInstruction(this.#input, offset, this.#base, this.#relative, this.#version);
     if (row.status !== 'decoded') throw fault(row.status + ' instruction: ' + row.operands.join(', '));
     const [op, value] = row.bytes;
     let next = (state.pc + row.bytes.length) & 0xffff;
     if (op >= 0x20) {
-      state.wait = durationTicks(op >> 5, state.noteFlags);
+      // Capture the lookup before consuming the one-shot override.
+      row.durationTable = state.noteFlags & 0x10 ? 2 : state.noteFlags & 0x20 ? 0 : 1;
+      row.durationTicks = durationTicks(op >> 5, row.durationTable);
+      state.wait = row.durationTicks;
       state.noteFlags &= ~0x10;
       state.noteCode = (op & 31) || null;
-      state.gate = state.noteCode === null ? 0 : (state.wait * state.gateFactor) >> 8;
+      if (this.#okiDriver) {
+        // OKI uses bit 0 for rest and bit 7 to suppress the next attack.
+        // 1941 consumes bit 6 on NOTE. SF2CE keeps it until toggled.
+        if (state.noteCode === null) state.noteFlags |= 1;
+        else {
+          if (state.noteFlags & 0x80) row.okiPreview = {tied:true,reason:'Tie · no sample retrigger'};
+          const nextTie = (state.noteFlags & 0x40) << 1;
+          state.noteFlags = (state.noteFlags & (this.#version === '2.00' ? 0x3e : 0x7e)) | nextTie;
+        }
+      } else state.gate = state.noteCode === null ? 0 : (state.wait * state.gateFactor) >> 8;
+    } else if (this.#okiDriver && op === 9) {
+      if (this.#version === '2.00') state.okiOctave = value;
+    } else if (this.#okiDriver && this.#version === '4.25' && [3,6,11,12,13].includes(op)) {
+      // Operand consumed without the corresponding FM latch.
+    } else if (this.#okiDriver && this.#version === '2.00' && op === 0x18) {
+      state.pan = value;
+      state.okiPan = (state.okiPan & 63) | value;
     } else if (op <= 0x03) {
       if (op === 2) state.noteFlags |= 0x10;
       else state.noteFlags ^= [0x20, 0x40, 0, 8][op];
@@ -91,6 +118,10 @@ export class Cps1Track {
       state.noteFlags = (state.noteFlags & (op === 4 ? 0x97 : 0xf8)) | value;
     } else if (op === 5) {
       state.tempoRaw = value * 256 + row.bytes[2];
+    } else if (row.mnemonic === 'TL_BIAS') {
+      if (!this.#oki) state.tlBias = value;
+    } else if (row.mnemonic === 'SKIP_BYTE') {
+      // 1941 consumes the operand without latching a score parameter.
     } else if (parameters.has(op)) {
       state[parameters.get(op)] = value;
     } else if (op >= 0x0e && op <= 0x11) {

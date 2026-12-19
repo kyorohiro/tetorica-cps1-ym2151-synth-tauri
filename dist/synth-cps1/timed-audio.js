@@ -18,3 +18,148 @@ export function createChipTimeline(chip,write,release,port){
     },
   };
 }
+
+// SF2CE effects-only scans. A preceding automatic start takes 468
+// more Z80 clocks than visiting a still-busy voice (VERIFICATION.md).
+export function sf2ceLoopClocks(voice, precedingStarts, scanPhase=1, fadeCommand=null) {
+  return 934 + 1444*(voice-1) + 468*precedingStarts + (scanPhase===0 ? updateCost(fadeCommand) : 0);
+}
+
+function updateCost(command) {
+  // $D038 active, non-overflow update. $F8 complements the high byte.
+  return command===0xf8 ? 318 : command===0xf9 ? 319 : 158;
+}
+
+// Minimum poll-to-poll work, including one timer service. Timer A stays
+// periodic: a late poll shortens the remaining wait for the following one.
+export const sf2cePeriod=14336;
+export function sf2ceScanClocks(group,phase,mask,starts,fresh,late,extra=0,aligned=false) {
+  const scan=group.music?.scan;
+  let work=6463+468*starts+extra;
+  for(let bits=mask;bits;bits>>>=1)work+=111*(bits&1);
+  if(!phase)work+=updateCost(group.fadeCommand);
+  if(scan)work+=phase ? scan.ordinary : fresh ? scan.update : scan.waiting;
+  if(!aligned)return Math.max(work,sf2cePeriod-late);
+  // Idle passes take 42 clocks. Relative to the nominal poll grid,
+  // the first eligible pass lands between -21 and +20 clocks.
+  const idle=Math.max(0,Math.ceil((sf2cePeriod-late-work-21)/42));
+  return work+idle*42;
+}
+
+// Lateness is CPU work in excess of the budget, excluding extra timer
+// services. Convert to wall time only at event boundaries. The phase
+// estimate is specific to the SF2CE poll site (see VERIFICATION.md).
+function serviceDelay(work) {
+  return 570*Math.floor((work+395)/(sf2cePeriod-570));
+}
+
+export function sf2cePoll(group,phase,mask,starts,fresh,late,extra=0,options) {
+  // A newly latched request is dispatched after the idle loop exits.
+  const work=sf2ceScanClocks(group,phase,mask,starts,fresh,late,extra,options?.aligned)+(options?.dispatch ?? 0);
+  const next=late+work-sf2cePeriod;
+  return {interval:work+serviceDelay(next)-serviceDelay(late),late:next};
+}
+
+// Empty effect slots take 111 fewer clocks. An odd FM neighbour
+// intervenes only before the retry, earlier FM pairs delay both writes.
+export function sf2ceLoopTiming(group,precedingStarts,phase,mask,fresh,late=0,manual=false) {
+  const {voice,music}=group;
+  let clocks=sf2ceLoopClocks(voice,precedingStarts,phase,group.fadeCommand);
+  let retry=group.retryClocks ?? 719;
+  for(let i=0;i<voice-1;i++)if(!(mask & (1<<i)))clocks-=111;
+  if(music) {
+    clocks+=phase ? music.ordinary : fresh ? music.update : music.waiting;
+    if(!phase)retry+=fresh ? music.retry : music.retryWait;
+  }
+  // Manual request uses a shorter path before the first pair.
+  if(manual)clocks-=188;
+  const atTrigger=serviceDelay(late+clocks);
+  return {clocks:clocks+atTrigger-serviceDelay(late),
+    retry:retry+serviceDelay(late+clocks+retry)-atTrigger};
+}
+
+// SF2CE only. Cumulative work since the first OKI write, in Z80 clocks.
+// Timer A expires every 14336 clocks. Each service consumes 570 of them.
+// The starting phase is an estimate unless supplied by a captured trace.
+// See sequencer/VERIFICATION.md, SF2CE mixed commands and timer phase.
+export function sf2ceElapsed(work,commands,phase) {
+  if(phase===undefined) {
+    const stop=!(commands[0]&128);
+    const mask=stop ? commands[0]>>3 : commands[1]>>4;
+    phase=(stop?2200:2320)+1333*Math.max(0,Math.log2(mask || 1));
+  }
+  const services=Math.max(0,1+Math.floor((phase+work-13936)/(14336-570)));
+  return work+570*services;
+}
+
+// The two sequence endpoints share one AudioContext. Anchor absolute
+// score milliseconds once, so a burst of late page callbacks keeps its
+// original spacing. Keyboard and single-step writes bypass this clock.
+export function sequenceClock(context){
+  let base,pausedAt,lastMs;
+  const now=()=>Math.round(context.currentTime*context.sampleRate);
+  return {
+    planned:ms=>base===undefined ? undefined : Math.round(base+ms*context.sampleRate/1000),
+    frame(ms){
+      if(!Number.isFinite(ms))return;
+      const offset=ms*context.sampleRate/1000;
+      const current=pausedAt??now();
+      base??=current+Math.round(context.sampleRate*0.05)-offset;
+      // After a host stall, move only the unsent suffix, keeping even
+      // short gate intervals intact. Reserve two render quanta for transit.
+      if(ms!==lastMs)base=Math.max(base,current+256-offset);
+      lastMs=ms;
+      return Math.round(base+offset);
+    },
+    pause(paused){
+      if(paused){pausedAt??=now();return 0;}
+      if(pausedAt===undefined)return 0;
+      const shift=now()-pausedAt;
+      if(base!==undefined)base+=shift;
+      pausedAt=undefined;
+      return shift;
+    },
+    reset(){base=pausedAt=lastMs=undefined;}
+  };
+}
+
+export function postSequence(port,data,frame){
+  port.postMessage(Number.isFinite(frame) ? {sequenceFrame:frame,batch:data} : data);
+}
+
+// Only used on dedicated sequencer nodes. Split the output quantum at
+// score boundaries; the normal register timeline still owns other nodes.
+export class SequenceQueue {
+  pending=[];
+  receive(data,paused,apply){
+    if(Number.isSafeInteger(data.sequenceFrame)){
+      this.pending.push(data);
+      return true;
+    }
+    if(data.sequenceShift)for(const event of this.pending)event.sequenceFrame+=data.sequenceShift;
+    if(data.method==='allNotesOff' || 'epoch' in data)this.pending.length=0;
+    if(this.pending.length && (Array.isArray(data) || data.commands)){
+      // An interactive effect/stop must not be overtaken by an earlier
+      // score batch. A paused step advances frozen state without rendering.
+      if(paused){
+        while(this.pending.length)apply(this.pending.shift().batch);
+      }else{
+        this.pending.push({sequenceFrame:this.pending.at(-1).sequenceFrame,batch:data});
+        return true;
+      }
+    }
+    return false;
+  }
+  render(offset,length,apply,render){
+    const end=offset+length;
+    while(this.pending.length){
+      const {sequenceFrame,batch}=this.pending[0];
+      const at=sequenceFrame-currentFrame;
+      if(at>=end)break;
+      if(at>offset){render(offset,at-offset);offset=at;}
+      this.pending.shift();
+      apply(batch);
+    }
+    render(offset,end-offset);
+  }
+}

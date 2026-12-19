@@ -365,16 +365,32 @@ main:has(#referenceSong:not([hidden])) .output canvas {height:48px;margin:.25rem
 #seqHex pre, #seqListing {height:clamp(16rem,43vh,32rem);overflow:auto;margin:.45rem 0;background:#1e1e1e;color:#eee;padding:.5rem;box-sizing:border-box}
 /* Transport labels and tick counts must not change flex line breaks. */
 #seqPause {width:5.6rem}
+#seqFade[hidden] {display:none}
+#seqFade {margin-top:.35rem;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+#seqFadeSpeed {width:7rem}
+#seqFadeValue {width:3ch;text-align:right}
+#seqFadeState {flex:0 1 22rem;font-size:.85rem;font-family:monospace;overflow-wrap:anywhere}
 #seqStatus {flex:1 1 14rem;min-width:0;min-height:1.45em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 #sequence :is(.seq-monitor,#seqEvents) {overflow:auto;scrollbar-gutter:stable;overflow-anchor:none}
 #sequence :is(.seq-monitor,#seqEvents) table {table-layout:fixed}
 #sequence :is(.seq-monitor,#seqEvents) th {position:sticky;top:0;background:var(--panel);z-index:1}
-#seqTracks {height:6rem}
+#seqTracks .seq-monitor {height:6rem}
+#seqTracks button {padding:0 .32rem;line-height:1.1}
+#seqTracks button[aria-pressed=true] {background:var(--deep-green);color:white}
+#seqState summary {cursor:pointer;font-size:.85rem;font-weight:600;color:var(--deep-green)}
+#seqFields {display:grid;grid-template-columns:repeat(auto-fit,minmax(8.8rem,1fr));gap:.2rem .65rem;margin:.3rem 0;font-size:.78rem}
+#seqFields div {display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
+#seqFields dd {margin:0;font:bold .82rem monospace}
+#seqSkipped {font-size:.8rem;white-space:nowrap;overflow:auto;height:2.7em;color:#794110}
+#seqTrace .seq-result {font-weight:bold;color:#794110}
+#seqTrace .seq-result[data-sent] {color:var(--deep-green)}
 #seqTracks table {min-width:37rem}
 #seqTracks th:last-child {width:23ch}
 #seqTracks td:last-child {white-space:normal}
 #seqFmMonitor {height:13.5rem}
-#seqFmMonitor table {min-width:45rem}
+#seqLfo {display:block;font: .9rem monospace;white-space:nowrap}
+#seqFmMonitor table {min-width:56rem}
+#seqFmMonitor th:nth-child(8) {width:11ch}
 #seqFmMonitor th:nth-child(4) {width:11ch}
 #seqFmMonitor th:last-child {width:23ch}
 #seqPcmMonitor {height:8rem}
@@ -401,3 +417,13 @@ main:has(#referenceSong:not([hidden])) .output canvas {height:48px;margin:.25rem
 #seqWrites button {padding:.05rem .35rem}
 
 #seqFile {max-width:min(100%,22rem)}
+
+#seqExport, #seqImport {max-width:min(95vw,28rem);background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:.65rem}
+#seqExportForm, #seqImportForm {display:grid;gap:.5rem}
+#seqImportForm input {max-width:100%;min-width:0}
+#seqExportError, #seqImportError {color:#922b10;overflow-wrap:anywhere}
+#seqLocation {display:flex;align-items:center;flex-wrap:wrap;gap:.25rem .65rem;font-size:.84rem}
+#seqPc {font-family:monospace;min-width:24ch}
+#seqMapping {color:var(--deep-green)}
+#seqHex pre,#seqListing {position:relative;white-space:pre}
+#sequence pre mark {background:#ffe28d;color:#241c0b}

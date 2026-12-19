@@ -21,15 +21,20 @@ export function createMonitors($, showLine) {
   const inspector = new Ym2151VoiceInspector();
   const history = [];
   let tracks = {}, voices = [];
-  const pitched = new Set();
+  const pitched = new Set(), routed = new Set();
   function renderFm() {
     if (fm.hidden) return;
-    updateRows(fm, inspector.read().channels.map(({channel,active,keyCode,keyFraction,pan,algorithm,operators}) => {
+    const {channels,lfo} = inspector.read();
+    const wave = ['Saw','Square','Triangle','Noise'][lfo.waveform];
+    const label = 'Shared LFO · '+wave+' · Rate '+hex(lfo.frequency)+' · PMD '+lfo.pmDepth+' · AMD '+lfo.amDepth;
+    if ($('seqLfo').textContent !== label) $('seqLfo').textContent = label;
+    updateRows(fm, channels.map(({channel,active,keyCode,keyFraction,pan,algorithm,pms,ams,operators}) => {
       const slot = 'FM'+(channel+1), state = tracks[slot];
       const route = (pan.left ? 'L' : '') + (pan.right ? 'R' : '');
       return [slot, active ? 'On' : 'Off', state?.instrument,
         pitched.has(channel) ? hex(keyCode)+' / '+hex(keyFraction << 2) : null, state?.volume,
-        route || '—', route ? algorithm : null, route ? operators.map(op=>op.tl).join(' / ') : null];
+        routed.has(channel) ? route || 'Mute' : null, routed.has(channel) ? algorithm : null, pms+' / '+ams,
+        operators.map((op,i)=>op.am ? i+1 : '–').join(''), routed.has(channel) ? operators.map(op=>op.tl).join(' / ') : null];
     }));
   }
   function renderPcm() {
@@ -44,15 +49,17 @@ export function createMonitors($, showLine) {
     if (log.hidden && history.length) return;
     const body = log.querySelector('tbody');
     body.replaceChildren();
-    for (const {tick,slot,line,bytes} of history.slice().reverse()) {
+    for (const {tick,timeMs,slot,line,bytes} of history.slice().reverse()) {
       const row = body.insertRow();
-      row.insertCell().textContent = tick ?? '—';
+      const tickCell = row.insertCell();
+      tickCell.textContent = tick ?? '—';
+      if (Number.isFinite(timeMs)) tickCell.title = 'Preview time · '+timeMs+' ms';
       row.insertCell().textContent = slot;
       const cell = row.insertCell();
       if (line) {
         const link = document.createElement('button');
         link.textContent = line;
-        link.onclick = () => showLine(line,true);
+        link.onclick = () => showLine(line,true,slot);
         cell.append(link);
       } else cell.textContent = '—';
       row.insertCell().textContent = bytes;
@@ -62,13 +69,14 @@ export function createMonitors($, showLine) {
     refresh() { renderFm(); renderPcm(); renderLog(); },
     record(tick, state, groups) {
       tracks = state.tracks;
-      for (const {slot,line,writes,commands,tick:eventTick=tick} of groups) {
+      for (const {slot,line,writes,commands,timeMs,tick:eventTick=tick} of groups) {
         for (const {register,value} of writes) {
           inspector.observeWrite(register,value);
+          if (register >= 0x20 && register < 0x28) routed.add(register - 0x20);
           if (register >= 0x28 && register < 0x30) pitched.add(register - 0x28);
         }
         const bytes = writes.length ? writes.map(w=>hex(w.register)+'←'+hex(w.value)) : commands.map(hex);
-        history.push({tick:eventTick,slot,line,bytes:bytes.join(' ')});
+        history.push({tick:eventTick,timeMs,slot,line,bytes:bytes.join(' ')});
       }
       history.splice(0,Math.max(0,history.length-64));
       renderFm();
@@ -88,6 +96,7 @@ export function createMonitors($, showLine) {
       tracks = {};
       inspector.reset();
       pitched.clear();
+      routed.clear();
       history.length = 0;
       renderLog();
       renderFm();

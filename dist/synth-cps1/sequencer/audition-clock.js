@@ -38,3 +38,210 @@ export class AuditionClock {
     return iterations * 16;
   }
 }
+
+// A score tick may span several 16 ms driver updates. Keep the raw score
+// tick interface for inspection, but drive all playback paths from this clock.
+export class PlaybackClock extends AuditionClock {
+  #earlyOki;
+  #starts = [];
+  constructor(earlyOki=false) {
+    super();
+    this.#earlyOki = earlyOki;
+  }
+
+  // An effect may arrive between a music stop and its queued start.
+  cancelOkiStart(voice) {
+    this.#starts = this.#starts.filter(row=>row.slot !== 'OKI'+voice);
+  }
+
+  // 1941 queues the start pair for the following driver update, after FM.
+  // Keep it out of the opcode list so stepping still fetches one instruction.
+  #okiEvents(frame, effectMask) {
+    if (!this.#earlyOki) return;
+    const fmStep = !frame.subtick && !frame.tickComplete && frame.instructions[0]?.slot.startsWith('FM');
+    const pending = [];
+    for (const start of this.#starts) {
+      if (start.timeMs > frame.timeMs || (start.timeMs === frame.timeMs && fmStep)) pending.push(start);
+      else (frame.updates ??= []).push(start.timeMs === frame.timeMs ? {...start,tick:frame.tick} : start);
+    }
+    this.#starts = pending;
+    for (const row of frame.instructions) {
+      if (!row.okiPreview?.phrase) continue;
+      // 1941 checks ownership after consuming the note and updating Tie.
+      // Reject before queueing: a delayed start must not escape after release.
+      if (effectMask & (1 << (Number(row.slot.slice(3))-1))) {
+        row.okiPreview = {blocked:true,reason:'Effect owns this OKI voice · note skipped'};
+        continue;
+      }
+      row.okiStop = true;
+      this.#starts.push({...row,okiStop:false,okiStart:true,bytes:null,mnemonic:'OKI start',
+        operands:[],tick:frame.tick,timeMs:frame.timeMs+16});
+    }
+  }
+
+  #gates = new Map();
+  #pending = [];
+  #boundary = [];
+  #deferredSlides = [];
+  #nextMs = 0;
+  #sameTick = false;
+  #index = 0;
+
+  get nextMs() { return this.#pending[this.#index]?.timeMs ?? this.#nextMs; }
+  get hasUpdates() { return this.#index < this.#pending.length; }
+
+  #interval(tick,zeroWait=false) {
+    const origin = this.#nextMs;
+    // Stop after one 16 ms update when a zero wait needs another fetch.
+    // Only advance other tracks if the shared tempo actually crossed a tick.
+    this.#sameTick = zeroWait && this.tempo>0 && this.carry+this.tempo<256;
+    const delay = this.#sameTick ? 16 : this.nextDelay([]);
+    this.#nextMs += delay;
+    if (this.#sameTick) this.carry+=this.tempo;
+    else this.nextTick++;
+    this.#index = 0;
+    this.#pending = [];
+    if (delay > 16 && this.#starts.some(s=>s.timeMs===origin+16)) {
+      this.#pending.push({tick,timeMs:origin+16,gateReleases:[],tickComplete:false,subtick:true,instructions:[]});
+    }
+    if (!Number.isFinite(delay) || !delay) return;
+    const steps = delay / 16;
+    const groups = new Map();
+    for (const [slot,gate] of this.#gates) {
+      const first = Math.max(1,Math.ceil(gate.left / this.tempo));
+      const last = Math.max(1,Math.ceil((gate.left + 256) / this.tempo));
+      for (let n=first;n<=Math.min(last,steps);n++) {
+        const release = {slot,notePc:gate.pc,noteTick:gate.tick,
+          tick:n===steps && !this.#sameTick ? tick+1 : tick, timeMs:origin+n*16,
+          write:{register:8,value:Number(slot.slice(2))-1}};
+        if (n===steps) this.#boundary.push(release);
+        else {
+          if (!groups.has(n)) groups.set(n,[]);
+          groups.get(n).push(release);
+        }
+      }
+      gate.left -= steps * this.tempo;
+      if (last <= steps) this.#gates.delete(slot);
+    }
+    for (const n of [...groups.keys()].sort((a,b)=>a-b)) {
+      const gateReleases = groups.get(n).sort((a,b)=>a.write.value-b.write.value);
+      if (n===1 && this.#pending.length) this.#pending[0].gateReleases = gateReleases;
+      else this.#pending.push({tick,timeMs:origin+n*16,gateReleases,tickComplete:false,subtick:true,instructions:[]});
+    }
+  }
+
+  advance(score, {single=false,live=false,effectMask=0}={}) {
+    if (live && this.hasUpdates) {
+      const update = this.#pending[this.#index++];
+      this.#okiEvents(update,effectMask);
+      update.delay = this.nextMs - update.timeMs;
+      return update;
+    }
+    const options={driverUpdate:true,sameTick:this.#sameTick};
+    const frame = single ? score.stepInstruction(options) : score.stepTick(options);
+    if (!frame) return null;
+    const releases = [];
+    const times = frame.updates && new Map();
+    // Instruction stepping can jump across several wait-only ticks.
+    for (;;) {
+      times?.set(this.nextTick,this.#nextMs);
+      while (this.hasUpdates) releases.push(...this.#pending[this.#index++].gateReleases);
+      releases.push(...this.#boundary);
+      this.#boundary = [];
+      if (this.nextTick >= frame.tick) break;
+      this.#interval(this.nextTick);
+    }
+    for (const update of frame.updates ?? []) update.timeMs = times.get(update.tick);
+    if (score.driverGates) {
+      frame.executionOrder = score.executionOrder;
+      // A single instruction may stop before another slot's release or glide.
+      const limit = frame.tickComplete ? Infinity : frame.executionOrder.indexOf(frame.instructions[0].slot);
+      const due = event => event.tick < frame.tick || frame.executionOrder.indexOf(event.slot) <= limit;
+      frame.gateReleases = releases.filter(due);
+      this.#boundary = releases.filter(event=>!due(event));
+      if (frame.updates || this.#deferredSlides.length) {
+        const slides = [...this.#deferredSlides,...(frame.updates ?? [])];
+        frame.updates = slides.filter(due);
+        this.#deferredSlides = slides.filter(event=>!due(event));
+      }
+    }
+    frame.timeMs = this.#nextMs;
+    this.#okiEvents(frame,effectMask);
+    if (score.driverGates && frame.instructions.some(row=>row.mnemonic === 'TEMPO')) {
+      // TEMPO clears the shared fractional accumulator even on a same-value
+      // write. Undo that fraction in every outstanding gate, keeping whole ticks.
+      const phase = this.carry % 256;
+      for (const gate of this.#gates.values()) gate.left += phase;
+      this.carry -= phase;
+    }
+    this.updateTempo(frame.instructions);
+    for (const row of frame.instructions) {
+      if (!row.fmGate) continue;
+      this.#gates.delete(row.slot);
+      if (!row.fmGate.enabled) continue;
+      const wait = Math.max(0,row.fmGate.duration - Math.floor(this.carry / 256));
+      const left = Math.floor(wait * row.fmGate.factor / 256)*256 - this.carry%256;
+      this.#gates.set(row.slot,{pc:row.pc,tick:frame.tick,left});
+    }
+    if (frame.tickComplete) {
+      this.#interval(frame.tick,frame.zeroWait);
+      if (this.#sameTick) frame.continuesTick=true;
+    }
+    frame.delay = this.nextMs - frame.timeMs;
+    return frame;
+  }
+}
+
+// Driver commands from the main CPU, separate from the score command stream.
+// See VERIFICATION.md, SF2CE sound latch fades and direction changes.
+export class Fade425 {
+  command = null;
+  speed = 0;
+  active = false;
+  phase = 0;
+  fm = 0;
+  oki = 0;
+
+  advance(updates) {
+    if (!updates || !this.active) return;
+    const sum=this.phase+this.speed*updates;
+    this.active=sum<=0xffff;
+    this.phase=Math.min(sum,0xffff);
+    const high=this.phase>>8;
+    this.fm=(this.command===0xf8 ? 255-high : high)>>1;
+    this.oki=this.fm>>2;
+  }
+
+  // Return true only when the driver also silences the music slots.
+  send(command,speed) {
+    if (![0xf8,0xf9].includes(command) || !Number.isInteger(speed) || speed<0 || speed>255)
+      throw RangeError('Expected $F8 or $F9 and speed 0–255');
+    if (!speed) {
+      Object.assign(this,new Fade425());
+      return false;
+    }
+    if (this.command===command) return false;
+    this.command=command;
+    this.speed=speed;
+    if (this.active) {
+      // Preserve the low byte and the effective levels until the next update.
+      this.phase^=0xff00;
+      if (command===0xf8) this.phase=Math.max(0xb000|(this.phase&255),this.phase);
+      return false;
+    }
+    this.active=true;
+    this.phase=command===0xf8?0xb000:1;
+    if (command===0xf8) this.fm=88;
+    return command===0xf8;
+  }
+}
+
+// A fresh command from idle, measured in driver updates rather than score ticks.
+export function fadeState425(command,speed,updates) {
+  if (!Number.isSafeInteger(updates) || updates<0) throw RangeError('Invalid SF2CE fade update count');
+  const fade=new Fade425();
+  fade.send(command,speed);
+  fade.advance(updates);
+  const {active,phase,fm,oki}=fade;
+  return {active,phase,fm,oki};
+}

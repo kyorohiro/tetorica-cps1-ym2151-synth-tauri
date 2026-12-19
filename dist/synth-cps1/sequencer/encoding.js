@@ -7,6 +7,14 @@ export const controls = [
 ];
 export const settings = ['PAN', null, 'MASTER_VOL', null, null, null, null, null];
 
+// The two measured programs dispatch $19 to different handlers.
+export function supportsCommand(version,name) {
+  if (name === 'TL_BIAS') return version === '4.25';
+  if (name === 'SKIP_BYTE') return version === '2.00';
+  if (name === 'MASTER_VOL') return version !== '2.00';
+  return true;
+}
+
 export function usesRelativeBranches(version) {
   if (!revisions.includes(version)) throw new RangeError('Unsupported CPS1 revision: ' + version);
   return version === '5.00' || version === '5.02';

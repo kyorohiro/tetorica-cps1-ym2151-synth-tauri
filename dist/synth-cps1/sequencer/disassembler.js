@@ -26,7 +26,7 @@ export function disassembleTrack(input, {version, base = 0} = {}) {
     throw new RangeError('Track slice must fit in the 16-bit address space');
   const rows = [];
   for (let offset = 0; offset < input.length;) {
-    const row = decodeInstruction(input, offset, base, relative);
+    const row = decodeInstruction(input, offset, base, relative, version);
     rows.push(row);
     offset += row.bytes.length;
   }
@@ -34,9 +34,12 @@ export function disassembleTrack(input, {version, base = 0} = {}) {
 }
 
 // Called with an in-bounds offset and a validated revision/address context.
-export function decodeInstruction(input, offset, base, relative) {
+export function decodeInstruction(input, offset, base, relative, version) {
   const pc = base + offset;
   const op = input[offset];
+  // Unknown length outside the measured dispatch table. Keep the next byte intact.
+  if (op < 0x20 && ((version === '2.00' && op >= 0x1a) || (version === '4.25' && op >= 0x1b)))
+    return {pc,bytes:[op],mnemonic:'DB',operands:[hex(op)],target:null,status:'unknown'};
   const size = instructionSize(op, input, offset, relative);
   const bytes = Array.from(input.subarray(offset, offset + size));
   const row = {pc, bytes, mnemonic: '', operands: [], target: null, status: 'decoded'};
@@ -68,6 +71,8 @@ export function decodeInstruction(input, offset, base, relative) {
     row.operands.push(hex(row.target, 4));
   } else {
     row.mnemonic = op === 0x17 ? 'END' : controls[op] ?? settings[op - 0x18];
+    if (op === 0x19 && version === '2.00') row.mnemonic = 'SKIP_BYTE';
+    if (op === 0x19 && version === '4.25') row.mnemonic = 'TL_BIAS';
     if (!row.mnemonic) {
       row.mnemonic = 'DB';
       row.status = 'unknown';

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import {Oki6295AudioEngine} from '../../js/okim6295audioengine.js';
 import {createKit} from '../kit.js';
 
 export function createOkiAuditionRom() {
@@ -16,7 +17,238 @@ export function okiStartBytes(phrase, voice, attenuation) {
   return [0x80 | phrase, (0x10 << (voice - 1)) | attenuation];
 }
 
+// The retry follows the corresponding OKI track and odd FM neighbour.
+export function effectRetryClocks(activeTracks=0) {
+  return 719+38*activeTracks;
+}
+
 export function okiStopByte(voice) {
   if (!Number.isInteger(voice) || voice < 1 || voice > 4) throw RangeError('Expected voice 1–4');
   return 8 << (voice - 1);
+}
+
+// SF2CE 4.25, one BGM and individual effects. Use the driver's ownership
+// snapshot at command dispatch, not the chip's instantaneous busy bits.
+export function okiStop425(control, effectMask) {
+  if (control !== 0xf2 && control !== 0xf7) throw RangeError('Expected $F2 or $F7');
+  if (!Number.isInteger(effectMask) || effectMask < 0 || effectMask > 15)
+    throw RangeError('Expected a four-bit effect ownership mask');
+  const targets = control === 0xf2 ? effectMask : 15 ^ effectMask;
+  return targets ? targets << 3 : null;
+}
+
+// One owner per physical slot. The saved effect is a restart record, not
+// a stack. Only the current sample and its pending replacement are retained.
+let serial = 0;
+export class OkiSlots425 {
+  constructor() { this.reset(); }
+  reset() {
+    this.busy = 0;
+    this.savedBusy = null;
+    this.releasedMask = 0;
+    this.pendingRelease = 0;
+    this.update = null;
+    this.retry = null;
+    this.startup = null;
+    this.fmGates = new Map();
+    this.loopFm = new Map();
+    this.loopOki = new Map();
+    this.loopTick = null;
+    this.ticket = null;
+    this.slots = Array.from({length:4},()=>({active:null,saved:null,priority:0}));
+  }
+  get mask() {
+    return this.slots.reduce((m,s,i)=>s.active ? m | (1<<i) : m,0);
+  }
+  state() {
+    return structuredClone({savedBusyMask:this.savedBusy,effectMask:this.mask,busyMask:this.busy,slots:this.slots});
+  }
+  // Ignore delayed worklet reports from before a replacement, reset or Stop.
+  sent() { return this.ticket = ++serial; }
+  // $05D9 -> $D022. Instruction stepping can span several worklet reports.
+  beginUpdate(tick) {
+    if (this.update === tick) return;
+    this.update = tick;
+    this.savedBusy = this.busy;
+    this.releasedMask = this.pendingRelease;
+    this.pendingRelease = 0;
+  }
+  start({voice,phrase,attenuation},busy=this.busy) {
+    const bit = 1<<(voice-1);
+    const commands = busy & bit ? [okiStopByte(voice)] : [];
+    this.busy |= bit;
+    return commands.concat(okiStartBytes(phrase,voice,attenuation));
+  }
+  music(voice,phrase,attenuation) {
+    return this.slots[voice-1].active ? [] : this.start({voice,phrase,attenuation},this.savedBusy ?? this.busy);
+  }
+  // A command for another voice changes the batch ticket but must leave
+  // a completed handoff on this voice observable until the host catches up.
+  revisions = [0,0,0,0];
+  get hasLoops() { return this.slots.some(s=>s.active && s.saved); }
+  refreshLoops(frame,fadeChanged) {
+    const changed=this.loopTick===frame.tick && (this.loopFm.size>0 || this.loopOki.size>0);
+    return this.mask && (fadeChanged || (this.hasLoops && changed)
+      || frame.instructions.some(row=>row.mnemonic==='END'));
+  }
+  trackWork(tracks,limit) {
+    let ordinary=0,update=0,waiting=0;
+    for(let ch=0;ch<limit;ch++) {
+      if(tracks.fm & (1<<ch)) {
+        ordinary+=38;
+        update+=this.loopFm.get(ch) ?? 376;
+        waiting+=376;
+      }
+      if(!(ch&1) && (tracks.oki & (1<<(ch/2)))) {
+        ordinary+=38;
+        update+=this.loopOki.get(ch/2+1) ?? 182;
+        waiting+=182;
+      }
+    }
+    return {ordinary,update,waiting};
+  }
+  loopWork(voice,tracks,scan) {
+    if(!scan)return {};
+    const neighbour=2*(voice-1);
+    const odd=!!(tracks.fm & (1<<neighbour));
+    // The retry already includes 38 clocks per active track on normal
+    // scans. On music updates replace that visit with the measured work.
+    const same=!!(tracks.oki & (1<<(voice-1)));
+    const retryWait=(odd ? 376-38 : 0)+(same ? 182-38 : 0);
+    const retry=retryWait+(odd ? (this.loopFm.get(neighbour) ?? 376)-376 : 0)
+      +(same ? (this.loopOki.get(voice) ?? 182)-182 : 0);
+    return {music:{tick:this.loopTick,...this.trackWork(tracks,neighbour),retry,retryWait,scan}};
+  }
+  loopPairs(score,fade,live=false) {
+    const tracks=score?.loopTracks425?.();
+    // Work after a retry still contributes to the next status poll.
+    const scan=this.hasLoops && (tracks?.fm || tracks?.oki) ? this.trackWork(tracks,8) : null;
+    return this.slots.flatMap(({active,saved},i)=>active && saved ?
+      [{voice:i+1,revision:this.revisions[i],handoff:active!==saved,
+        ...this.loopWork(i+1,tracks,scan),
+        ...(live && scan && this.loopTick!=null && {liveTick:true}),
+        ...(fade?.active && {fadeCommand:fade.command}),
+        retryClocks:effectRetryClocks(score?.effectTrackCount(i+1)),
+        commands:this.loopCommands(saved)}] : []);
+  }
+  loopCommands({voice,phrase,attenuation}) {
+    const pair=okiStartBytes(phrase,voice,attenuation);
+    return pair.concat(pair);
+  }
+  startEffect(effect) {
+    const commands = this.start(effect);
+    return commands.concat(commands.slice(-2));
+  }
+  effect(voice,phrase,{priority=1,loop=false,attenuation=0}={}) {
+    okiStartBytes(phrase,voice,attenuation);
+    if (!Number.isInteger(priority) || priority<0 || priority>255 || typeof loop!=='boolean')
+      throw RangeError('Expected priority 0–255 and a boolean loop flag');
+    const slot = this.slots[voice-1];
+    const effect = {voice,phrase,attenuation,priority,loop};
+    this.deferred=false;
+    if (priority<slot.priority) {
+      if (slot.active && loop && priority && priority>=(slot.saved?.priority ?? 0)) {
+        slot.saved=effect;
+        this.deferred=true;
+        this.revisions[voice-1]++;
+      }
+      return [];
+    }
+    this.revisions[voice-1]++;
+    if (loop) slot.saved = priority ? effect : null;
+    else if (slot.saved?.priority===priority) slot.saved=null;
+    if (this.retry?.voice === voice) this.retry = null;
+    slot.active=effect;
+    slot.priority=priority;
+    return this.startEffect(effect);
+  }
+  poll(ticket,busy,localMask=0,resumed=0) {
+    if (!ticket || ticket!==this.ticket) return [];
+    this.busy=busy&15;
+    const restarts=[];
+    this.slots.forEach((slot,i)=>{
+      if (slot.saved && (localMask & resumed & (1<<i))) {
+        slot.active=slot.saved;
+        slot.priority=slot.saved.priority;
+      }
+      if (!slot.active || ((this.busy|localMask) & (1<<i))) return;
+      slot.active=slot.saved;
+      if (!slot.active) this.pendingRelease |= 1<<i;
+      slot.priority=slot.active?.priority ?? 0;
+      if (slot.active) restarts.push({voice:i+1,commands:this.startEffect(slot.active,true)});
+    });
+    return restarts;
+  }
+  stop(voice) {
+    if (voice !== undefined && this.retry?.voice === voice) this.retry = null;
+    const command=voice===undefined ? okiStop425(0xf2,this.mask) : okiStopByte(voice);
+    this.slots.forEach((slot,i)=>{
+      if (voice!==undefined && voice!==i+1) return;
+      slot.active=slot.saved=null;
+      // Individual $F5/$F6 leave the priority behind on SF2CE.
+      if (voice===undefined || voice<=2) slot.priority=0;
+    });
+    if (command===null) return [];
+    this.busy &= ~(command>>3);
+    return [command];
+  }
+}
+
+
+// 1941 shares priority and loop retention with SF2CE. Only effects use
+// these slots here. The playback clock handles deferred BGM starts.
+export class OkiSlots200 extends OkiSlots425 {
+  loopCommands({voice,phrase,attenuation}) {
+    return okiStartBytes(phrase,voice,attenuation);
+  }
+  effect(voice,phrase,settings={}) {
+    const commands=super.effect(voice,phrase,settings);
+    // Priority zero triggers the chip but leaves $D084–87 clear for BGM.
+    if (commands.length && settings.priority===0) this.slots[voice-1].active=null;
+    return commands;
+  }
+  startEffect({voice,phrase,attenuation},restart=false) {
+    this.busy |= 1<<(voice-1);
+    const pair = okiStartBytes(phrase,voice,attenuation);
+    return restart ? pair : [okiStopByte(voice),...pair];
+  }
+  stop(voice) {
+    // $F2 stops owned voices individually. A targeted stop is a Synth control.
+    if (voice !== undefined) okiStopByte(voice);
+    const commands=[];
+    this.slots.forEach((slot,i)=>{
+      if (voice === undefined ? !slot.active : voice !== i+1) return;
+      commands.push(okiStopByte(i+1));
+      slot.active=slot.saved=null;
+      slot.priority=0;
+      this.busy &= ~(1<<i);
+    });
+    return commands;
+  }
+}
+
+// Offline BGM-only replay. Count chip clocks instead of rendering silence
+// between events. The audition worklet uses 1 MHz with pin 7 high.
+export function replaySlots(mode,version,rom) {
+  if (mode === undefined || mode === 'manual') return;
+  if (mode === 'driver' && version === '2.00') return;
+  if (mode !== 'driver' || version !== '4.25') throw Error('OKI driver mode requires version 4.25');
+  const chip = new Oki6295AudioEngine({clock:0x80000000+1000000});
+  chip.loadOki6295Rom(rom);
+  const ends = [0,0,0,0];
+  class ReplaySlots extends OkiSlots425 {
+    seek(sample) {
+      this.now = Math.floor(sample*1000000/(44100*132));
+      this.busy = ends.reduce((mask,end,i)=>end>this.now ? mask|(1<<i) : mask,0);
+    }
+    // Only an accepted start replaces the physical sample. A BGM note
+    // blocked by an effect must not extend the effect's lifetime.
+    start(event,busy) {
+      const {voice,phrase}=event;
+      const {start,stop} = chip.sampleRange(phrase);
+      ends[voice-1] = this.now + 2*(stop-start+1);
+      return super.start(event,busy);
+    }
+  }
+  return new ReplaySlots();
 }

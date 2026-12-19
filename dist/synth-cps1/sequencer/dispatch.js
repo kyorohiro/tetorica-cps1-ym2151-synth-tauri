@@ -1,32 +1,451 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import {auditionPatch} from './fm-audition.js';
-import {okiStartBytes} from './oki-audition.js';
+import {auditionPatch, driverPatch425} from './fm-audition.js';
+import {okiStartBytes,okiStopByte,effectRetryClocks} from './oki-audition.js';
 
 export const duetTable = Uint8Array.of(0x80,1,0,0, 0x80,11,0,0);
 
 export function eventsForTick(frame) {
-  const releases = frame.gateReleases.map(({slot,notePc,noteTick,write,tick}) => ({
-    slot, tick, pc:notePc, mnemonic:'Gate end', operands:['(note at tick '+noteTick+')'], fmPreview:{writes:[write]}
+  const releases = frame.gateReleases.map(({slot,notePc,noteTick,write,tick,timeMs}) => ({
+    slot, tick, timeMs, pc:notePc, mnemonic:'Gate end', operands:['(note at tick '+noteTick+')'], fmPreview:{writes:[write]}
   }));
-  return [...releases, ...frame.instructions];
+  if (frame.executionOrder) {
+    const rank = event => frame.executionOrder.indexOf(event.slot);
+    return [...releases,...(frame.updates ?? []),...frame.instructions].sort((a,b)=>
+      (a.tick ?? frame.tick)-(b.tick ?? frame.tick) ||
+      (a.timeMs ?? frame.timeMs)-(b.timeMs ?? frame.timeMs) || rank(a)-rank(b));
+  }
+  const timed = frame.updates ? [...releases,...frame.updates].sort((a,b)=>a.tick-b.tick || (a.timeMs ?? 0)-(b.timeMs ?? 0)) : releases;
+  return [...timed, ...frame.instructions];
 }
 
 // Both editors audition only initialized FM slots and populated OKI phrases.
-export function dispatch(item, audible, version, phrases, voice, attenuation) {
+export function dispatch(item, audible, version, phrases, voice, attenuation, slots) {
   const {slot, mnemonic, bytes} = item;
   const writes = [], commands = [];
+  if (item.okiPreview?.blocked) return {writes,commands,blocked:true};
   let patch;
   if (slot.startsWith('FM') && mnemonic === 'INSTR') {
     const channel = Number(slot.slice(2)) - 1;
-    patch = version === '4.25' ? item.fmPatch?.writes : auditionPatch(channel, bytes[1]);
+    patch = version === '4.25' || item.fmPatch !== undefined ? item.fmPatch?.writes : auditionPatch(channel, bytes[1]);
     if (patch) {
       audible.add(slot);
-      writes.push(...patch);
+      writes.push(...(version === '4.25' ? driverPatch425(channel,item.fmPatch) : patch));
     } else if (audible.delete(slot)) writes.push({register:8,value:channel});
-  } else if (item.fmPreview?.writes && audible.has(slot)) {
+  } else if (item.fmPreview?.writes && (audible.has(slot) || (version === '2.00' && ['VOL','PAN'].includes(mnemonic)))) {
     writes.push(...item.fmPreview.writes);
   } else if (item.okiPreview?.phrase && phrases.includes(item.okiPreview.phrase)) {
-    commands.push(...okiStartBytes(item.okiPreview.phrase,voice,attenuation));
+    if (item.okiStop) commands.push(okiStopByte(Number(slot.slice(3))));
+    else if (item.okiStart) commands.push(item.okiPreview.selectByte,item.okiTrigger);
+    else if (slots) {
+      const target = Number(slot.slice(3));
+      if (item.okiAttenuation === null) return {writes,commands,volumeSkipped:true};
+      commands.push(...slots.music(target,item.okiPreview.phrase,item.okiAttenuation ?? 0));
+      if (!commands.length) return {writes,commands,blocked:true};
+    } else commands.push(...okiStartBytes(item.okiPreview.phrase,voice,attenuation));
   }
   return {patch,writes,commands};
+}
+
+// SF2CE effect records send two pairs, optionally preceded by Stop.
+export function effectRetries(groups,score) {
+  let offset=0;
+  const retries=[];
+  for (const {commands,voice,activeTracks} of groups) {
+    offset+=commands.length;
+    if (commands.length===4 || commands.length===5) retries.push({offset:offset-2,clocks:effectRetryClocks(activeTracks ?? score?.effectTrackCount(voice))});
+  }
+  return retries;
+}
+
+// Measured paths without timer service. Unclassified FM paths retain
+// the short baseline rather than extrapolating a cost per register.
+function fmWorkClocks(registers,ch,gates,tick,loopReturn=false) {
+  const gate=gates?.get(ch);
+  // Between attacks the driver still visits a waiting FM slot. The
+  // last release clears its gate, taking two extra Z80 clocks.
+  if (gate && tick<gate.end) {
+    if (!registers.length) return 376;
+    if (registers.length===1 && registers[0]===8) return tick>gate.release ? 563 : 561;
+  }
+  const note=[96+ch,104+ch,112+ch,120+ch,40+ch,48+ch,8];
+  const keyOff=registers.length===8 && registers[0]===8;
+  const offset=keyOff ? 1 : 0;
+  if(registers.length===7+offset && note.every((r,i)=>registers[i+offset]===r))
+    return (keyOff ? 7447 : 7201)+(gate?.extra ?? 0)-(loopReturn ? 13 : 0);
+  return 0;
+}
+
+// Measured SF2CE $D047 update intervals, excluding timer service.
+// See VERIFICATION.md "SF2CE polling between attacks". The idle loop
+// advances in whole 42-clock passes, retaining the remainder across notes.
+const timerWork=14336-570;
+function poll425(work) {
+  return work+42*Math.max(0,Math.ceil((745-work)/42));
+}
+
+// Count driver updates from the last TEMPO reset. Rounding a single
+// note length independently discards fractional ticks at e.g. TEMPO 224.
+function update425(tick,tempo) {
+  return Math.ceil(tick*256/tempo);
+}
+
+// Relative to GATE 192, the measured multiply path
+// costs six clocks per additional set bit, even for equal gate lengths.
+function gate425(factor,duration,previous,afterZeroWait) {
+  let bits=0;
+  for(let v=factor;v;v>>>=1)bits+=v&1;
+  // The preceding note determines whether a final Key Off shares this
+  // attack. The current factor affects the multiply and the next release.
+  const keyOff=previous?.lastAtAttack ?? false;
+  const ticks=(duration*factor)>>8;
+  return {ticks,keyOff,lastAtAttack:ticks===duration-1,
+    // After a zero wait the driver takes the zero-mask path instead
+    // of a normal first attack or the 59-clock repeated attack.
+    extra:6*(bits-2)+(afterZeroWait?-223:previous && !previous.restUntil && !keyOff?59:0)};
+}
+
+function regular425(rows,fmCount,tempo) {
+  const gates=new Map();
+  const tracks=new Set(rows.map(row=>row.slot));
+  const okiCount=tracks.size-fmCount;
+  if(!tracks.has('OKI1') || okiCount<3 || okiCount>4)return null;
+  for(const slot of tracks) {
+    const setup=rows.filter(r=>r.slot===slot);
+    const opcodes=slot.startsWith('FM')?'TEMPO INSTR OCTAVE GATE REST':'TEMPO INSTR REST';
+    if(setup.map(r=>r.mnemonic).join(' ')!==opcodes || setup.at(-1).bytes[0]!==32)return null;
+  }
+  const f=8-fmCount, o=4-okiCount;
+  const origin=13519-114*(f+o);
+  const load=104002-8915*f-2238*o;
+  const wait=28362-431*f-296*o;
+  const lead=update425(3,tempo);
+  const phase=poll425(origin+load+(lead-1)*wait-(4*lead-1)*timerWork);
+  return {tracks,gates,f,o,tempo,next:3,phase,resetTick:0};
+}
+
+// Use the resolved wait, since identical selectors can use different tables.
+function prepareAttack425(state,rows) {
+  let wait;
+  const pending=new Set(state.tracks);
+  for(const row of rows) {
+    if(!pending.has(row.slot))return false;
+    if(row.mnemonic==='TEMPO') {
+      const tempo=row.bytes[1]*256+row.bytes[2];
+      if(tempo<96 || tempo>256)return false;
+      state.tempo=tempo;
+      state.resetTick=state.next;
+    } else if(row.mnemonic==='NEXT_TABLE' || row.mnemonic==='TOGGLE_TABLE' ||
+              (row.mnemonic==='GATE' && row.slot.startsWith('FM'))) {
+      // NOTE already carries the resolved table and gate.
+      continue;
+    } else if(row.mnemonic==='NOTE') {
+      wait ??= row.durationTicks;
+      if(wait===undefined || row.durationTicks!==wait)return false;
+      if(row.slot.startsWith('FM')) {
+        if(!row.fmGate || (!row.fmGate.enabled && wait!==0))return false;
+        const ch=Number(row.slot.slice(2))-1;
+        const {factor,duration}=row.fmGate;
+        state.duration=duration;
+        const gate=gate425(factor,duration,state.gates.get(ch),row.afterZeroWait);
+        state.gates.set(ch,gate);
+      }
+      pending.delete(row.slot);
+    } else return false;
+  }
+  return !pending.size;
+}
+
+function advance425(state,stops,controlWork,continuesTick) {
+  const {f,o}=state;
+  const tick=state.next-state.resetTick;
+  const start=state.resumeUpdate ?? update425(tick,state.tempo);
+  const end=state.duration ? update425(tick+state.duration,state.tempo) : start+1;
+  state.resumeUpdate=state.duration ? undefined : end;
+  const idle=28834-490*f-296*o;
+  let work=87154-7315*f-1226*o+44*stops+controlWork+(end-start-1)*idle;
+  for(const gate of state.gates.values()) {
+    work+=gate.extra;
+    if(gate.keyOff)work+=246;
+    if(!state.duration)continue;
+    // The final Key Off costs two more clocks. For a gate ending one tick before retrigger
+    // it falls on the next attack, already counted in that attack.
+    const off=Math.max(start+1,update425(tick+gate.ticks,state.tempo));
+    const last=update425(tick+gate.ticks+1,state.tempo);
+    work+=(Math.min(last+1,end)-off)*185;
+    if(last<end)work+=2;
+  }
+  state.phase=poll425(state.phase+work-4*(end-start)*timerWork);
+  state.next+=state.duration || (continuesTick?0:1);
+}
+
+function regularPhase425(state,stop) {
+  // $D047 to V1 select is 1557 clocks. Align the unrounded origin
+  // with the elapsed helper's timer threshold (13936 vs fitted 13932).
+  const alignment=13936-13932;
+  return (state.phase+1557+alignment-(stop?116:0))%timerWork;
+}
+
+// Regular attacks use the tempo accumulator. The startup-only fallback requires TEMPO 256.
+// Keep the normal phase outside the dense initial FM setup path.
+function startup425(rows) {
+  const fm=new Set(), rests=new Set(), gates=new Set(), octaves=new Set();
+  let setup=0,tempo;
+  for(const {slot,mnemonic,bytes} of rows) {
+    if(mnemonic==='TEMPO') {
+      const value=bytes[1]*256+bytes[2];
+      if(value<96 || value>256 || (tempo!==undefined && tempo!==value))return null;
+      tempo=value;
+    }
+    if(slot.startsWith('FM')) {
+      if(mnemonic==='INSTR')fm.add(slot);
+      if(mnemonic==='GATE')gates.add(slot);
+      if(mnemonic==='OCTAVE' && bytes[1]===3)octaves.add(slot);
+      if(mnemonic==='REST' && bytes[0]===32)rests.add(slot);
+    } else {
+      setup+=({REST:1312,INSTR:727,TEMPO:907,TOGGLE_TIE:437})[mnemonic] ?? 0;
+    }
+  }
+  if(fm.size<6 || tempo===undefined ||
+      [...fm].some(slot=>!rests.has(slot) || !gates.has(slot) || !octaves.has(slot)))return null;
+  // Six loaded FM channels and four initialized OKI tracks give 4592.
+  const regular=regular425(rows,fm.size,tempo);
+  const fallback=tempo===256 && rows.every(r=>r.mnemonic!=='GATE' || r.bytes[1]===192);
+  if(!fallback && !regular)return null;
+  return {fm,regular,fallback,phase:4592+(fm.size-6)*9893+setup-4*2946};
+}
+
+function entryPhase425(frame,slots,target,stop) {
+  const startup=slots.startup;
+  if(startup?.regular && target===1)return regularPhase425(startup.regular,stop);
+  if(!startup?.fallback || target>2 || (frame.tick!==3 && frame.tick!==6))return;
+  const {fm,phase}=startup;
+  // Two FM tracks are visited before V2. The second attack includes Key Off.
+  let clocks=Math.max(2320,phase)-(stop?116:0);
+  if(target===2) {
+    clocks+=1333;
+    for(const slot of ['FM1','FM2'])if(fm.has(slot))clocks+=frame.tick===3?320:566;
+  }
+  return clocks%timerWork;
+}
+
+// The worklet consumes relative clock delays at command byte offsets.
+export function appendOkiBatch(commands,delays,group) {
+  const offset=commands.length;
+  if(group.delayClocks) delays.push({offset,clocks:group.delayClocks});
+  if(group.restartClocks) delays.push({offset:offset+1,clocks:group.restartClocks});
+  // Store the batch origin once, including when a Stop precedes the pair.
+  if(group.phase!==undefined && delays.length)delays[0].phase=group.phase;
+  commands.push(...group.commands);
+}
+
+// Music work relative to an absent track on an SF2CE loop scan.
+// REST and a tied continuation still consume time without a chip write.
+function loopOkiClocks(item,result) {
+  if(item.mnemonic==='REST')return 588;
+  if(item.mnemonic!=='NOTE')return null;
+  if(item.okiPreview?.tied)return 668;
+  if(result.blocked)return 732;
+  if(result.volumeSkipped)return 808;
+  if(result.commands.length===3)return 1156; // Stop before start
+  if(result.commands.length===2)return 1112;
+  return null;
+}
+
+// SF2CE polls once, then visits OKI1, FM1, retry 1, FM2, OKI2, ...
+// Measured additional SF2CE work between writes. Repeated table
+// commands each cost time, but only one lookup occurs per note.
+function controlClocks425(item) {
+  switch(item.mnemonic) {
+    case 'TEMPO': return item.slot.startsWith('FM')?894:904;
+    case 'GATE': return 625;
+    case 'TOGGLE_TABLE': return 437;
+    case 'NEXT_TABLE': return 415;
+    case 'NOTE': return [32,0,48][item.durationTable]-(item.afterZeroWait && item.slot.startsWith('OKI')?95:0);
+    default: return 0;
+  }
+}
+
+// A retry is a second select/trigger pair, never another stop or score fetch.
+export function* dispatchTick(frame,audible,version,phrases,voice,attenuation,slots) {
+  // A manual Step may have sent the first pair in a previous batch.
+  let intervening, previousRetry, phase, blockedLead, stops=0, starts=0;
+  if(slots && !frame.subtick) {
+    if(!frame.tickComplete)slots.startup=null;
+    else if(frame.tick===0)slots.startup=startup425(frame.instructions);
+    else if(slots.startup) {
+      const regular=slots.startup.regular;
+      if(regular) {
+        const due=frame.tick===regular.next;
+        const valid=due ? prepareAttack425(regular,frame.instructions) : !frame.instructions.length;
+        if(!valid || slots.mask)slots.startup.regular=null;
+      }
+      if((frame.tick>6 || !slots.startup.fallback) && !slots.startup.regular)slots.startup=null;
+      else if(frame.tick===3 && slots.mask)slots.startup.phase+=2730;
+    }
+  }
+  const regular=slots?.startup?.regular;
+  // Keep per-slot history when independent rhythms break the shared
+  // polling-phase model. A wait can span several OKI attacks.
+  const gates=slots?.fmGates;
+  const captureLoopWork=slots?.hasLoops && frame.tickComplete && !frame.subtick;
+  const loopFm=captureLoopWork ? new Map() : null;
+  let gateWork;
+  if(slots)slots.loopOki.clear();
+  if(slots && !loopFm) {
+    slots.loopTick=null;
+    slots.loopFm.clear();
+  }
+  let controlWork=0, pendingControl=0;
+  function takeRetry() {
+    const {item,commands,voice:target} = slots.retry;
+    const delayClocks=intervening && 582+fmWorkClocks(intervening,2*target-2,gates,frame.tick)+pendingControl;
+    pendingControl=0;
+    previousRetry={target,fm:new Map(),oki:[],setup:[]};
+    intervening=undefined;
+    slots.retry = null;
+    const retry={writes:[],commands,delayClocks,phase};
+    phase=undefined;
+    return [{...item,mnemonic:'OKI retry',bytes:null,operands:[]},retry];
+  }
+  if (slots && !frame.subtick) slots.beginUpdate(frame.timeMs ?? frame.tick);
+  for (const item of eventsForTick(frame)) {
+    if (slots?.retry && frame.executionOrder.indexOf(item.slot) >=
+        frame.executionOrder.indexOf('FM'+(2*slots.retry.voice))) yield takeRetry();
+    if(gates && item.slot.startsWith('FM')) {
+      const ch=Number(item.slot.slice(2))-1;
+      // GATE has no register write, but delays this channel's attack.
+      if(loopFm && item.mnemonic==='GATE') {
+        gateWork ??= new Map();
+        gateWork.set(ch,(gateWork.get(ch) ?? 0)+controlClocks425(item));
+      }
+      if(item.mnemonic==='REST' || item.mnemonic==='END')gates.delete(ch);
+      // Keep the silent interval distinct from a sustained gate. Measured
+      // with table zero selectors 1–3 in the SF2CE loop probe.
+      if(loopFm && item.mnemonic==='REST' && item.durationTable===0 && item.durationTicks<=8)
+        gates.set(ch,{restStart:frame.tick,restUntil:frame.tick+item.durationTicks});
+      if(item.fmGate) {
+        const {factor,duration}=item.fmGate;
+        const gate=regular?.gates.get(ch) ?? gate425(factor,duration,gates.get(ch),item.afterZeroWait);
+        gates.set(ch,{...gate,tableZero:item.durationTable===0 && duration<=8,end:frame.tick+duration,release:frame.tick+gate.ticks});
+      }
+    }
+    if((!regular && intervening) || (regular && frame.tick===regular.next)) {
+      // Charge only the next write gap, and the complete update once.
+      const clocks=controlClocks425(item);
+      pendingControl+=clocks;
+      controlWork+=clocks;
+    }
+    const result = dispatch(item,audible,version,phrases,voice,attenuation,slots);
+    if(captureLoopWork && item.slot.startsWith('OKI')) {
+      const cost=loopOkiClocks(item,result);
+      if(cost!==null)slots.loopOki.set(Number(item.slot.slice(3)),cost);
+    }
+    if (result.blocked && item.slot==='OKI1') blockedLead=[[],[]];
+    if (result.writes.length && item.slot.startsWith('FM')) {
+      const ch=Number(item.slot.slice(2))-1;
+      if(loopFm) {
+        if(!loopFm.has(ch))loopFm.set(ch,[]);
+        for(const w of result.writes)loopFm.get(ch).push(w.register);
+      }
+      if(previousRetry && !previousRetry.fm.has(ch))previousRetry.fm.set(ch,[]);
+      const registers=intervening ?? previousRetry?.fm.get(ch) ?? blockedLead?.[ch];
+      if(registers) for(const w of result.writes)registers.push(w.register);
+    }
+    // A silent slot still consumes driver time. Record the terminal
+    // instruction separately from a wait counter already in progress.
+    if(previousRetry && item.slot.startsWith('OKI') && !result.commands.length) {
+      const v=Number(item.slot.slice(3));
+      if(item.mnemonic==='INSTR' || item.mnemonic==='VOL')
+        previousRetry.setup[v]=(previousRetry.setup[v] ?? 0)+(item.mnemonic==='INSTR'?727:640);
+      else if(item.mnemonic==='REST') previousRetry.oki[v]=1921+(previousRetry.setup[v] ?? 0);
+      else if(item.okiPreview?.tied) previousRetry.oki[v]=(slots.mask & (1<<(v-1)))?2112:2001;
+      else if(result.blocked) previousRetry.oki[v]=2176;
+    }
+    if (slots && result.commands.length) {
+      const target=Number(item.slot.slice(3));
+      // The next write is either Stop ($06BD) or an idle start ($06E1).
+      // A busy start follows its Stop even for the first slot in a batch.
+      const stop=result.commands.length===3;
+      if(!previousRetry)phase=entryPhase425(frame,slots,target,stop);
+      // V2 is the first audible slot after an effect blocks V1. FM1
+      // and FM2 still advance the timer phase before the first write.
+      if(!previousRetry && blockedLead && target===2 && phase===undefined) {
+        phase=(stop?2200:2320)+2176;
+        blockedLead.forEach((regs,ch)=>{phase+=fmWorkClocks(regs,ch,gates,frame.tick);});
+      }
+      blockedLead=undefined;
+      if(phase!==undefined)phase=(phase+pendingControl)%timerWork;
+      starts++;
+      if(stop){stops++; result.restartClocks=160;}
+      if(previousRetry && previousRetry.target<target) {
+        let clocks=stop?1747:1863;
+        // After retry V1 the driver visits FM2, OKI2, FM3, FM4, OKI3...
+        // SF2CE checks effect ownership even when a BGM slot is waiting.
+        // Releasing the slot also costs work on the first free update.
+        for(let v=previousRetry.target+1;v<target;v++) {
+          const bit=1<<(v-1);
+          const wait=(slots.mask & bit) ? 1626 : 1515;
+          clocks+=previousRetry.oki[v] ?? ((frame.waitingOki & bit) ? wait : 1333);
+        }
+        for(let v=previousRetry.target+1;v<=target;v++)
+          if(slots.releasedMask & (1<<(v-1)))clocks+=231;
+        // The driver visits waiting FM tracks even when they write nothing.
+        // V1 → V2 covers FM2, V1 → V3 also includes FM3 and FM4.
+        for(let ch=2*previousRetry.target-1;ch<2*(target-1);ch++)
+          clocks+=fmWorkClocks(previousRetry.fm.get(ch) ?? [],ch,gates,frame.tick);
+        result.delayClocks=clocks+pendingControl;
+      }
+      pendingControl=0;
+      previousRetry=undefined;
+      intervening=[];
+      slots.retry = {item:{...item,tick:frame.tick,timeMs:frame.timeMs},
+        voice:target,commands:result.commands.slice(-2)};
+    }
+    yield [item,result];
+  }
+  if (slots?.retry && frame.tickComplete) yield takeRetry();
+  if(loopFm) {
+    slots.loopTick=frame.tick;
+    slots.loopFm.clear();
+    for(const [ch,gate] of gates) {
+      if(gate.restStart===frame.tick) {
+        // The previous gate can issue its final Key Off on the REST
+        // update. Its measured overhead is 563 - 376 clocks.
+        const regs=loopFm.get(ch);
+        const keyOff=regs?.length===1 && regs[0]===8;
+        slots.loopFm.set(ch,784+(keyOff ? 187 : 0));
+      } else if(gate.restUntil>frame.tick)slots.loopFm.set(ch,317);
+    }
+    for(const [ch,regs] of loopFm) {
+      const work=fmWorkClocks(regs,ch,gates,frame.tick,true);
+      // Repeated attacks in the SF2CE loop probe cost 13 clocks less
+      // than the corresponding inter-OKI estimate. See VERIFICATION.md.
+      // Both the seven-write attack and one preceded by Key Off
+      // pay for the table lookup. A standalone Key Off does not.
+      if(!work)continue;
+      const attack=regs.length===7 || regs.length===8;
+      const extra=attack ? (gates.get(ch)?.tableZero ? 32 : 0)+(gateWork?.get(ch) ?? 0) : 0;
+      slots.loopFm.set(ch,work+extra);
+    }
+  }
+  if(regular && !frame.subtick && frame.tick===regular.next) {
+    if(starts===4-regular.o)advance425(regular,stops,controlWork,frame.continuesTick);
+    else slots.startup.regular=null;
+  }
+  if(slots?.startup && !slots.startup.regular && !frame.subtick && frame.tick===3) {
+    // Only the eight-FM case still exhibited backlog at the second attack.
+    const state=slots.startup;
+    if(state.fm.size<8)slots.startup=null;
+    else {
+      let cost=0;
+      for(const row of frame.instructions)if(row.slot.startsWith('OKI')){
+        if(row.mnemonic==='REST')cost+=1921;
+        if(row.mnemonic==='NOTE'){
+          const owned=slots.mask & (1<<(Number(row.slot.slice(3))-1));
+          cost+=owned ? 2176 : 2445;
+        }
+      }
+      state.phase+=cost-4*2445-18894+(slots.mask?1220:0);
+    }
+  }
 }

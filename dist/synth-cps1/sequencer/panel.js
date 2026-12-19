@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import {postSequence} from '../timed-audio.js';
 import {installSequenceLanguage, validateSequence} from './language.js';
+import {trackFields, explainEvent} from './inspection.js';
 import {createMonitors} from './monitors.js';
-import {AuditionClock} from './audition-clock.js';
+import {slotOrder} from './song-header.js';
+import {MusicFade425} from './fade425.js';
+import {PlaybackClock} from './audition-clock.js';
 import {playableSamples} from '../sample-view.js';
-import {createOkiAuditionRom, okiStopByte} from './oki-audition.js';
+import {createOkiAuditionRom, okiStopByte, OkiSlots200, OkiSlots425} from './oki-audition.js';
 import {loadMonacoRuntime} from '../../playground/playground_monaco.js?v=fm2610-code-monaco-1';
-import {dispatch, duetTable, eventsForTick} from "./dispatch.js";
-import {demoFm425, readFm425Table, patchRegisterLines} from './fm-audition.js';
-import {songHeaderSize} from './song-header.js';
-import {disassembleTrack, formatInstruction} from './disassembler.js';
+import {appendOkiBatch, dispatchTick, duetTable, effectRetries} from "./dispatch.js";
+import {demoLfoBank, demoFm200, readFm200Table, demoFm425, readFm425Table, patchRegisterLines} from './fm-audition.js';
+import {inspectImage, address} from './image.js';
+import {createPcView} from './pc-view.js';
 import {assembleSongWithLines} from './assembler.js';
 import {readOkiInstrumentTable} from './oki-phrase.js';
 import {Cps1Score} from './score.js';
@@ -21,7 +25,28 @@ export function setupSequencer($, audio) {
   const source = $('seqText'), host = $('seqEditor'), status = $('seqStatus');
   const step = $('seqStep'), instruction = $('seqInstruction'), table = $('seqTrace').tBodies[0];
   const tracksBody = $('seqTracks').querySelector('tbody');
-  const dump = $('seqHex').querySelector('pre'), listing = $('seqListing');
+  const pcView = createPcView($), lastPcs = new Map();
+  let binary = null, image = null, textVersion = $('seqVersion').value;
+  function inspect() {
+    if (!image) {
+      const options = scoreOptions();
+      const {bytes} = binary ?? assembleSongWithLines(source.value,options);
+      image = {bytes,base:options.base,...inspectImage(bytes,options)};
+    }
+    return image;
+  }
+  function followPc(state) {
+    if ($('seqLocation').hidden || !image) return;
+    const track = image.tracks.find(t=>t.slot===selectedSlot) ?? image.tracks[0];
+    const current = state?.tracks[track.slot];
+    const pc = state?.fault?.slot === track.slot ? state.fault.pc : lastPcs.get(track.slot) ?? track.entry;
+    pcView.follow(track.slot,pc,current?.ended ? null : current?.pc);
+  }
+  $('seqFollow').onchange = () => {
+    selectedSlot = $('seqFollow').value;
+    if (visibleState) showTracks(visibleState);
+    else followPc();
+  };
   function selectPanel(group, id) {
     for (const button of group.children) {
       const target = button.getAttribute('aria-controls');
@@ -30,28 +55,21 @@ export function setupSequencer($, audio) {
     }
   }
   function selectView(id) {
+    if (binary && id === 'seqSource') id = 'seqListing';
     selectPanel($('seqViews'), id);
+    $('seqLocation').hidden = true;
     if (id === 'seqSource') {
       editor?.layout();
       return;
     }
-    const output = id === 'seqHex' ? dump : listing;
-    if (output.textContent) return;
     try {
-      const options = scoreOptions();
-      const {bytes} = assembleSongWithLines(source.value, options);
-      if (output === listing) {
-        listing.textContent = disassembleTrack(bytes.subarray(songHeaderSize), {
-          version:options.version, base:options.base + songHeaderSize
-        }).map(formatInstruction).join('\n');
-      } else {
-        const rows = [];
-        for (let offset = 0; offset < bytes.length; offset += 16) {
-          rows.push('$'+hex(options.base + offset, 4)+'  '+hexBytes(bytes.subarray(offset, offset+16)));
-        }
-        dump.textContent = rows.join('\n');
-      }
-    } catch (error) { output.textContent = error.message; }
+      pcView.render(id,inspect());
+      $('seqLocation').hidden = false;
+      followPc(visibleState);
+    } catch (error) {
+      const output = id === 'seqHex' ? $('seqHex').querySelector('pre') : $('seqListing');
+      output.textContent = error.message;
+    }
   }
   for (const button of $('seqViews').children)
     button.onclick = () => selectView(button.getAttribute('aria-controls'));
@@ -62,13 +80,93 @@ export function setupSequencer($, audio) {
   let editor, markings, score, lines, loading;
 
   const bank = $('seqOkiTable'), file = $('seqOkiFile');
-  let customTable, customFm;
+  let customTable, customFm, customVersion;
   const fmBank = $('seqFmTable'), fmFile = $('seqFmFile');
 
   const voice = $('seqOkiVoice'), attenuation = $('seqOkiAtt');
   for (let code = 0; code < 16; code++) attenuation.add(new Option(String(code), String(code)));
   attenuation.value = '1';
+  const driver = $('seqDriverOki'), phrase = $('seqPhrase');
+  let slots = null, driverPort = null, fmPort = null, fade = null;
+  const speed = $('seqFadeSpeed');
+  speed.oninput = () => { $('seqFadeValue').value = speed.value; };
+  function sendFm(port,writes,at) {
+    postSequence(port,writes.map(({register,value}) => ({method:'writeRegister',args:[register,value]})),at);
+  }
+  function sendFade(command,value) {
+    if (!fade || !driverPort || pendingAudio) return;
+    const {writes,commands} = fade.send(command,value,slots);
+    if (writes.length) sendFm(fmPort,writes);
+    const loops=slots.loopPairs(score,fade.state);
+    if (commands.length || loops.length) driverPort.postMessage({commands,ticket:slots.sent(),loops});
+    if (writes.length || commands.length) {
+      const state = score.getState();
+      const groups = [];
+      if (writes.length) groups.push({slot:'Fade FM',writes,commands:[]});
+      if (commands.length) groups.push({slot:'Fade OKI',writes:[],commands});
+      monitors.record(state.tick,state,groups);
+    }
+    controls();
+  }
+  $('seqFadeIn').onclick = () => sendFade(0xf8,Number(speed.value));
+  $('seqFadeOut').onclick = () => sendFade(0xf9,Number(speed.value));
+  $('seqFadeClear').onclick = () => sendFade(0xf9,0);
+  function showFade() {
+    if (!fade) return;
+    const {command,active,speed,fm,oki} = fade.state;
+    const busy = !driverPort || pendingAudio;
+    $('seqFadeIn').disabled = busy || command === 0xf8;
+    $('seqFadeOut').disabled = busy || command === 0xf9;
+    $('seqFadeClear').disabled = busy || !command;
+    const direction = command === 0xf8 ? 'In' : 'Out';
+    const label = command ? direction+' '+speed+(active ? '' : ' done') : 'Idle';
+    const text = label+' · Att. FM '+fm+' / OKI '+oki;
+    if ($('seqFadeState').textContent !== text) $('seqFadeState').textContent = text;
+  }
+  function configureSlots() {
+    const early = driver.checked && $('seqVersion').value === '2.00';
+    slots = early ? new OkiSlots200() : driver.checked ? new OkiSlots425() : null;
+    $('seqFade').hidden = !slots || early;
+    $('seqEffects').hidden = !slots;
+    $('seqAttLabel').textContent = slots ? 'Effect attenuation' : 'Attenuation';
+    $('seqVoiceLabel').textContent = slots ? 'Effect voice' : 'OKI audition voice';
+    reset();
+  }
+  driver.onchange = configureSlots;
+  function showOwners() {
+    const names = slots?.slots.flatMap(({active},i) =>
+      active ? ['V'+(i+1)+' · #'+active.phrase+' P'+active.priority] : []);
+    $('seqOwners').textContent = names?.length ? names.join(' / ') : 'No effects';
+  }
+  function sendEffects(groups) {
+    showOwners();
+    const commands = groups.flatMap(g=>g.commands);
+    if (!commands.length) return;
+    driverPort.postMessage({commands,ticket:slots.sent(),loops:slots.loopPairs(score,fade?.state),retries:effectRetries(groups,score)});
+    recordEffects(groups);
+  }
+  function recordEffects(groups) {
+    const state = score.getState();
+    monitors.record(state.tick,state,groups.map(({voice,commands})=>({
+      slot:voice ? 'SFX V'+voice : 'SFX',writes:[],commands
+    })));
+  }
+  $('seqTrigger').onclick = () => {
+    const target = Number(voice.value);
+    const priority = $('seqPriority');
+    if (!priority.reportValidity() || !priority.value) return;
+    const commands = slots.effect(target,Number(phrase.value),{
+      priority:priority.valueAsNumber,loop:$('seqLoop').checked,attenuation:Number(attenuation.value)
+    });
+    if (commands.length) clock.cancelOkiStart(target);
+    if (slots.deferred) driverPort.postMessage({commands:[],ticket:slots.sent(),loops:slots.loopPairs(score,fade?.state)});
+    else sendEffects([{voice:target,commands}]);
+    if (!commands.length) status.textContent = 'Lower priority · no immediate start';
+  };
+  $('seqStopEffects').onclick = () => sendEffects([{commands:slots.stop()}]);
   $('seqOkiStop').onclick = () => {
+    if (slots) clock.cancelOkiStart(Number(voice.value));
+    if (slots) return sendEffects([{voice:voice.value,commands:slots.stop(Number(voice.value))}]);
     const command = okiStopByte(Number(voice.value));
     if (audio.stopOki(command) && score) {
       const state = score.getState();
@@ -79,11 +177,16 @@ export function setupSequencer($, audio) {
 
   const sampleBank = $('seqSampleBank'), demoRom = createOkiAuditionRom();
   let banks = new Map(), rom = demoRom, phrases = playableSamples(rom);
+  function listPhrases() {
+    phrase.replaceChildren(...phrases.map(id=>new Option('#'+id,String(id))));
+  }
+  listPhrases();
   function selectSampleBank() {
     const next = banks.get(sampleBank.value)?.bytes ?? demoRom;
     if (rom === next) return;
     rom = next;
     phrases = playableSamples(rom);
+    listPhrases();
     reset();
   }
   sampleBank.onchange = selectSampleBank;
@@ -92,10 +195,34 @@ export function setupSequencer($, audio) {
   let generation = 0, pendingAudio = false;
   const play = $('seqPlay'), pause = $('seqPause');
   let playing = false, paused = false, timer, deadline = 0, remaining = 0;
-  let clock = new AuditionClock();
+  let clock = new PlaybackClock();
+  // The driver prepares writes ahead of the worklets. Present the matching
+  // snapshot only after the audio clock has reached its scheduled frame.
+  const presentations = [];
+  let visibleState, animation;
+  function presentDue() {
+    if (paused || !presentations.length) return;
+    const now = audio.renderFrame();
+    while (presentations.length && presentations[0].at <= now) presentations.shift().paint();
+    if (presentations.length && animation === undefined) {
+      animation = requestAnimationFrame(() => {
+        animation = undefined;
+        presentDue();
+      });
+    }
+  }
+  function clearPresentations() {
+    cancelAnimationFrame(animation);
+    animation = undefined;
+    presentations.length = 0;
+  }
   function controls() {
-    instruction.disabled = step.disabled = source.disabled || playing || pendingAudio || !!score?.ended || !!score?.getState().fault;
-    play.disabled = source.disabled || playing || paused || pendingAudio;
+    showFade();
+    $('seqStopEffects').disabled = !driverPort || pendingAudio;
+    $('seqTrigger').disabled = !driverPort || pendingAudio || !phrases.length;
+    $('seqOkiStop').disabled = !!slots && (!driverPort || pendingAudio);
+    instruction.disabled = step.disabled = !currentPath || !!binary?.problem || playing || pendingAudio || !!score?.ended || !!score?.getState().fault;
+    play.disabled = !currentPath || !!binary?.problem || playing || paused || pendingAudio;
     pause.disabled = (!playing && !paused) || pendingAudio;
     pause.textContent = paused ? 'Resume' : 'Pause';
   }
@@ -104,12 +231,17 @@ export function setupSequencer($, audio) {
     playing = paused = false;
     audio.pause(false);
   }
-  function stopChips() {
-    audio.stop();
-    monitors.silence();
+  function stopChips(ms) {
+    driverPort = fmPort = null;
+    fade = slots && !(slots instanceof OkiSlots200) ? new MusicFade425() : null;
+    slots?.reset();
+    showOwners();
+    audio.stop(ms);
+    if (!Number.isFinite(ms)) monitors.silence();
   }
   function silence() {
     cancelPlayback();
+    clearPresentations();
     generation++;
     pendingAudio = false;
     stopChips();
@@ -118,23 +250,40 @@ export function setupSequencer($, audio) {
 
   function reset() {
     silence();
+    visibleState = undefined;
     monitors.reset();
     audibleSlots.clear();
-    listing.textContent = dump.textContent = '';
-    if ($('seqSource').hidden) selectView('seqSource');
+    const view = $('seqHex').hidden ? 'seqListing' : 'seqHex';
+    lastPcs.clear();
+    pcView.clear();
+    image = binary;
     tracksBody.replaceChildren();
+    selectedSlot = null;
+    skippedNotes.clear();
+    showFields();
     score = null;
     lines = null;
     table.replaceChildren();
     markings?.clear();
-    status.textContent = '';
-    clock = new AuditionClock();
+    status.textContent = binary?.problem ? 'Inspection only · '+binary.problem : '';
+    if (binary) selectView(view);
+    else if ($('seqSource').hidden) selectView('seqSource');
+    clock = new PlaybackClock(driver.checked && $('seqVersion').value === '2.00');
     remaining = 0;
     controls();
   }
 
-  function showLine(line, focus = false) {
+  function showLine(line, focus = false, slot) {
     if (!line) return;
+    if (binary) {
+      if (focus) {
+        selectedSlot = slot;
+        showTracks(visibleState);
+        if ($('seqListing').hidden) selectView('seqListing');
+        pcView.follow(slot,parseInt(line.slice(1),16));
+      }
+      return;
+    }
     if (focus && $('seqSource').hidden) selectView('seqSource');
     if (editor) {
       markings.set([{range: {startLineNumber:line, endLineNumber:line, startColumn:1, endColumn:1},
@@ -148,21 +297,65 @@ export function setupSequencer($, audio) {
     }
   }
 
+  let selectedSlot = null;
+  const fields = new Map(), skippedNotes = new Map();
+  for (const name of Object.keys(trackFields())) {
+    const pair = document.createElement('div');
+    const label = document.createElement('dt'), value = document.createElement('dd');
+    label.textContent = name;
+    pair.append(label,value);
+    $('seqFields').append(pair);
+    fields.set(name,value);
+  }
+  function showFields(track) {
+    $('seqSlot').textContent = selectedSlot ?? '—';
+    $('seqSkipped').textContent = 'Last skipped NOTE · '+(skippedNotes.get(selectedSlot) ?? '—');
+    for (const [name, value] of Object.entries(trackFields(track,visibleState?.globalTranspose))) {
+      const cell = fields.get(name), text = String(value ?? '—');
+      if (cell.textContent !== text) cell.textContent = text;
+    }
+  }
   function showTracks({tracks, fault}) {
-    tracksBody.replaceChildren();
-    for (const [slot, track] of Object.entries(tracks)) {
-      const row = tracksBody.insertRow();
+    const slots = slotOrder.filter(slot=>tracks[slot]);
+    if (!selectedSlot) selectedSlot = slots[0];
+    // Slots stay in header order until reset. Keep the buttons and focus stable.
+    let index = 0;
+    for (const slot of slots) {
+      const track = tracks[slot];
+      let row = tracksBody.rows[index++];
+      if (!row) {
+        row = tracksBody.insertRow();
+        const button = document.createElement('button');
+        button.textContent = slot;
+        button.setAttribute('aria-controls','seqState');
+        button.onclick = () => {
+          selectedSlot = slot;
+          $('seqState').open = true;
+          showTracks(visibleState);
+        };
+        row.insertCell().append(button);
+      }
+      row.cells[0].firstChild.setAttribute('aria-pressed',String(slot === selectedSlot));
       const loops = track.loops.flatMap((loop, index) => loop ? [index+' / '+loop.remaining] : []);
       const state = fault?.slot === slot ? 'Fault' : track.ended ? 'End' : track.wait ? 'Waiting' : 'Ready';
-      for (const value of [slot, state, '$'+track.pc.toString(16).toUpperCase().padStart(4,'0'),
-        track.wait, track.gate, loops.join(', ') || '—']) row.insertCell().textContent = value;
+      const values = [state, '$'+hex(track.pc,4), track.wait, track.okiTiePending === undefined ? track.gate : '—', loops.join(', ') || '—'];
+      values.forEach((value,i) => {
+        const cell = row.cells[i+1] ?? row.insertCell();
+        if (cell.textContent !== String(value)) cell.textContent = value;
+      });
     }
+    showFields(tracks[selectedSlot]);
+    followPc({tracks,fault});
   }
 
   function scoreOptions() {
-    const options = {version:$('seqVersion').value,base:0x4000};
+    const options = {...(binary?.mapping ?? {version:$('seqVersion').value,base:0x4000,headerAddress:0x4000})};
+    if (['2.00','4.25'].includes(options.version)) {
+      if (fmBank.value === 'custom' && customVersion === options.version) options.fmInstrumentTable = customFm;
+      else if (['vibrato','tremolo'].includes(fmBank.value)) options.fmInstrumentTable = demoLfoBank(options.version,fmBank.value);
+      else options.fmInstrumentTable = options.version === '2.00' ? demoFm200 : demoFm425;
+    }
     if (options.version === '4.25') {
-      options.fmInstrumentTable = fmBank.value === 'custom' ? customFm : demoFm425;
       if (bank.value === 'duet') options.okiInstrumentTable = duetTable;
       if (bank.value === 'custom') options.okiInstrumentTable = customTable;
     }
@@ -171,33 +364,35 @@ export function setupSequencer($, audio) {
 
   async function advance(single=false) {
     const current = generation;
+    const deliveries = [];
     instruction.disabled = step.disabled = true;
     try {
       if (!score) {
         const options = scoreOptions();
-        const built = assembleSongWithLines(source.value,options);
+        const built = binary ?? assembleSongWithLines(source.value,options);
         score = Cps1Score.fromBinary(built.bytes,options);
         lines = built.lines;
       }
-      const frame = single ? score.stepInstruction() : score.stepTick();
-      const state = score.getState();
-      showTracks(state);
-      table.replaceChildren();
-      markings?.clear();
-      const events = eventsForTick(frame);
-      const writes = [], okiCommands = [], groups = [];
-      for (const item of events) {
-        const result = dispatch(item,audibleSlots,$('seqVersion').value,phrases,Number(voice.value),Number(attenuation.value));
+      if (!playing) while (presentations.length) presentations.shift().paint();
+      const frame = clock.advance(score,{single,live:playing,effectMask:slots?.mask});
+      const fading=fade?.state.active;
+      fade?.apply(frame);
+      const state = {...score.getState(),globalTranspose:score.globalTranspose};
+      const ended = score.ended;
+      const rows = document.createElement('tbody'), skipped = new Map();
+      let at;
+      const writes = [], okiCommands = [], groups = [], retries = [];
+      for (const [item,result] of dispatchTick(frame,audibleSlots,$('seqVersion').value,phrases,Number(voice.value),Number(attenuation.value),fade ? slots : null)) {
         writes.push(...result.writes);
-        okiCommands.push(...result.commands);
-        const row = table.insertRow();
-        const line = lines.get(item.pc);
+        appendOkiBatch(okiCommands,retries,result);
+        const row = rows.insertRow();
+        const line = binary ? address(item.pc) : lines.get(item.pc);
         for (const value of [item.slot, '$'+item.pc.toString(16).toUpperCase(), line,
           [item.mnemonic, item.operands.join(', ')].join(' ').trim()]) row.insertCell().textContent = value;
         const button = document.createElement('button');
-        button.textContent = String(line);
-        button.setAttribute('aria-label','Show source line '+line);
-        button.onclick = () => showLine(line,true);
+        button.textContent = binary ? 'View' : String(line);
+        button.setAttribute('aria-label',(binary?'Show instruction ':'Show source line ')+line);
+        button.onclick = () => showLine(line,true,item.slot);
         row.cells[2].replaceChildren(button);
         row.insertCell().textContent = item.bytes ? hexBytes(item.bytes) : '—';
         const preview = row.insertCell();
@@ -208,65 +403,112 @@ export function setupSequencer($, audio) {
             const summary = document.createElement('summary');
             summary.textContent = item.fmPatch ? 'Voice '+item.bytes[1]+' · Alg '+item.fmPatch.algorithm+' · FB '+item.fmPatch.feedback+' · Key mask $'+hex(item.fmPatch.keyMask << 3) : 'Demo voice 0';
             const registers = document.createElement('div');
-            for (const text of patchRegisterLines(patch,item.fmPatch?.keyMask)) {
+            for (const text of patchRegisterLines(result.writes,item.fmPatch?.keyMask)) {
               const line = document.createElement('div');
               line.textContent = text;
               registers.append(line);
             }
             details.append(summary, registers);
             preview.append(details);
-          } else {
-            preview.textContent = 'No audition instrument';
+          } else if (result.writes.length) {
+            preview.textContent = '$08←$'+hex(result.writes[0].value);
           }
         } else if (item.fmPreview?.writes) {
           const hex = value => '$' + value.toString(16).toUpperCase().padStart(2, '0');
           preview.textContent = item.fmPreview.writes.map(({register,value}) => {
-            const name = item.mnemonic === 'VOL' ? 'TL (audition)' : register === 8 ? ((value & 0x78) ? 'Key On' : 'Key Off') : register < 0x28 ? 'Pan' : register < 0x30 ? 'KC' : 'KF';
+            const name = register === 1 ? 'LFO reset' : register >= 0x60 && register < 0x80 ? 'TL' : register === 8 ? ((value & 0x78) ? 'Key On' : 'Key Off') : register < 0x28 ? 'Pan' : register < 0x30 ? 'KC' : 'KF';
             return name + ' ' + hex(register) + '←' + hex(value);
           }).join(' · ');
-        } else if (item.okiPreview?.phrase) {
-          const hex = n => '$'+n.toString(16).toUpperCase().padStart(2,'0');
-          const phrase = item.okiPreview.phrase;
-          preview.textContent = 'Phrase '+hex(phrase)+' · Select '+hex(item.okiPreview.selectByte);
-          const {commands} = result;
-          if (commands.length) {
-            preview.textContent += ' · Start '+hex(commands[1])+' · Voice '+voice.value+' · Attenuation '+attenuation.value;
-          } else preview.textContent = 'Phrase '+phrase+' · Empty';
-        } else preview.textContent = item.okiPreview?.reason ?? item.fmPreview?.reason ?? '';
+        } else if (item.okiStop && result.commands.length) {
+          preview.textContent = 'Stop $'+hex(result.commands[0])+' · Start on next update';
+        } else if (item.okiStart && result.commands.length) {
+          preview.textContent = 'Select $'+hex(result.commands[0])+' · Start $'+hex(item.okiTrigger)+
+            ' · Voice mask $'+hex(item.okiTrigger>>4)+' · Attenuation '+item.okiAttenuation;
+        } else if (result.commands.length) {
+          preview.textContent = 'Phrase $'+hex(item.okiPreview.phrase)+' · Select $'+hex(result.commands.at(-2))+
+            ' · Start $'+hex(result.commands.at(-1))+' · Voice '+(slots ? item.slot.slice(3) : voice.value)+' · Attenuation '+(result.commands.at(-1)&15);
+        }
+        const reason = explainEvent(item,result,$('seqVersion').value,driver.checked);
+        if (reason) preview.prepend(reason+(preview.textContent ? ' · ' : ''));
+        const badge = document.createElement('span');
+        badge.className = 'seq-result';
+        preview.prepend(badge);
         if (result.writes.length || result.commands.length) {
-          groups.push({tick:item.tick ?? frame.tick,slot:item.slot,line,writes:result.writes,commands:result.commands});
+          badge.textContent = 'Pending · ';
+          deliveries.push({badge, fm:result.writes.length > 0});
+          groups.push({tick:item.tick ?? frame.tick,timeMs:item.timeMs ?? frame.timeMs,slot:item.slot,line,writes:result.writes,commands:result.commands});
+        } else {
+          badge.textContent = 'No write · ';
+          if (item.mnemonic === 'NOTE') skipped.set(item.slot,'Tick '+frame.tick+(binary?' · PC ':' · Line ')+line+' · '+reason);
         }
       }
-      status.textContent = 'Tick '+frame.tick+(single && frame.instructions.length ? ' · '+frame.instructions[0].slot+' '+frame.instructions[0].mnemonic : '')+(score.ended ? ' · End' : '');
-      const last = events.at(-1);
-      if (last) showLine(lines.get(last.pc));
+      const paint = () => {
+        visibleState = state;
+        for (const row of frame.instructions) lastPcs.set(row.slot,row.pc);
+        for (const [slot,reason] of skipped) skippedNotes.set(slot,reason);
+        table.replaceChildren(...Array.from(rows.rows));
+        markings?.clear();
+        showTracks(state);
+        status.textContent = 'Tick '+frame.tick+(single && frame.instructions.length ? ' · '+frame.instructions[0].slot+' '+frame.instructions[0].mnemonic : '')+(ended ? ' · End' : '');
+        if (!binary && !$('seqSource').hidden) showLine(lines.get(lastPcs.get(selectedSlot)));
+        if (!Number.isFinite(frame.delay) && !ended && !single) status.textContent += ' · TEMPO 0';
+        monitors.record(frame.tick,state,groups);
+        if (ended) monitors.silence();
+      };
       if (frame.fault) {
-        showLine(lines.get(frame.fault.pc));
+        paint();
+        if (!binary) showLine(lines.get(frame.fault.pc));
         throw Error(frame.fault.slot+' · '+frame.fault.message);
       }
-      if (writes.length || okiCommands.length) {
+      const refreshLoops=slots?.refreshLoops(frame,fading!==fade?.state.active);
+      const needOki = okiCommands.length || refreshLoops || (slots && !driverPort);
+      if (writes.length || needOki) {
         pendingAudio = true;
         controls();
         const [port, okiPort] = await Promise.all([
-          writes.length ? audio.prepare() : null,
-          okiCommands.length ? audio.prepareOki(rom) : null
+          writes.length || (fade && !fmPort) ? audio.prepare() : null,
+          needOki ? audio.prepareOki(rom) : null
         ]);
         if (current !== generation) return;
         pendingAudio = false;
         if (paused) audio.pause(true);
-        port?.postMessage(writes.map(({register,value}) => ({method:'writeRegister',args:[register,value]})));
-        okiPort?.postMessage({commands:okiCommands});
+        function markSent(isFm) {
+          for (const {badge,fm} of deliveries) if (fm === isFm) {
+            badge.textContent = 'Sent · ';
+            badge.dataset.sent = '';
+          }
+        }
+        at=playing ? audio.frame?.(frame.timeMs) : undefined;
+        if (slots && port) fmPort = port;
+        if (writes.length) {
+          sendFm(port,writes,at);
+          markSent(true);
+        }
+        if (slots && okiPort) driverPort = okiPort;
+        if (okiCommands.length || refreshLoops) {
+          postSequence(okiPort,{commands:okiCommands,retries,ticket:slots?.sent(),loops:slots?.loopPairs(score,fade?.state,playing)},at);
+          markSent(false);
+        }
       }
-      monitors.record(frame.tick,state,groups);
-      remaining = clock.frameDelay(frame);
+      if (playing && at === undefined) at = ended ? audio.frame?.(frame.timeMs) : audio.planned?.(frame.timeMs);
+      if (Number.isFinite(at)) {
+        // Also drain on ticks when a background tab suspends animation frames.
+        presentations.push({at,paint});
+        presentDue();
+      } else paint();
+      remaining = frame.delay;
       if (score.ended) {
+        const end=playing ? frame.timeMs : undefined;
         cancelPlayback();
-        stopChips();
+        stopChips(end);
       }
       controls();
     } catch (error) {
       if (current !== generation) return;
+      for (const {badge} of deliveries)
+        if (!badge.hasAttribute('data-sent')) badge.textContent = 'Not sent · ';
       pendingAudio = false;
+      clearPresentations();
       cancelPlayback();
       stopChips();
       controls();
@@ -277,10 +519,7 @@ export function setupSequencer($, audio) {
   step.onclick = () => advance();
   instruction.onclick = () => advance(true);
   function schedule(delay, origin = performance.now()) {
-    if (!Number.isFinite(delay)) {
-      status.textContent += ' · TEMPO 0';
-      return;
-    }
+    if (!Number.isFinite(delay)) return;
     deadline = origin + delay;
     timer = setTimeout(run, Math.max(0, deadline - performance.now()));
   }
@@ -301,7 +540,9 @@ export function setupSequencer($, audio) {
     if (paused) {
       paused = false;
       playing = true;
-      audio.pause(false);
+      const shift = audio.pause(false) ?? 0;
+      for (const item of presentations) item.at += shift;
+      presentDue();
       schedule(remaining);
     } else {
       clearTimeout(timer);
@@ -315,11 +556,31 @@ export function setupSequencer($, audio) {
   let currentPath, onEdit;
   source.oninput = () => {
     reset();
-    if (currentPath) onEdit(source.value);
+    if (currentPath && !binary) onEdit(source.value);
   };
-  $('seqVersion').onchange = () => {
-    $('seqFmBank').hidden = $('seqVersion').value !== '4.25';
+  function updateVersion() {
+    const version = $('seqVersion').value;
+    $('seqFmBank').hidden = !['2.00','4.25'].includes(version);
+    const custom = fmBank.querySelector('[value="custom"]');
+    if (custom) {
+      custom.disabled = custom.hidden = customVersion !== version;
+      if (custom.disabled && selectedFm === 'custom') fmBank.value = selectedFm = 'demo';
+    }
+    $('seqDriverChoice').hidden = !['2.00','4.25'].includes(version);
+    if (driver.checked) {
+      driver.checked = !$('seqDriverChoice').hidden;
+      configureSlots();
+    }
     $('seqOkiBank').hidden = $('seqVersion').value !== '4.25';
+    $('seqVersion').disabled = !!binary;
+    $('seqViews').firstElementChild.hidden = !!binary;
+    $('seqMapping').textContent = binary ? 'Read-only · Base '+address(binary.mapping.base)+' · Header '+address(binary.mapping.headerAddress) : '';
+    $('seqWrites').querySelectorAll('th')[2].textContent = binary ? 'PC' : 'Line';
+    $('seqTrace').querySelectorAll('th')[2].textContent = binary ? 'Jump' : 'Line';
+  }
+  $('seqVersion').onchange = () => {
+    textVersion = $('seqVersion').value;
+    updateVersion();
     reset();
   };
   let selectedFm = fmBank.value;
@@ -334,13 +595,19 @@ export function setupSequencer($, audio) {
     if (!picked) return;
     fmFile.value = '';
     try {
-      if (picked.size > 5120) throw Error('Expected an extracted FM table of at most 5120 bytes');
+      const version = $('seqVersion').value;
+      const early = version === '2.00';
+      if (picked.size > (early ? 8192 : 5120)) throw Error('Expected an extracted FM table');
       const bytes = new Uint8Array(await picked.arrayBuffer());
-      readFm425Table(bytes);
+      if (version !== $('seqVersion').value) return;
+      if (early) readFm200Table(bytes);
+      else readFm425Table(bytes);
+      customVersion = version;
       customFm = bytes;
       let option = fmBank.querySelector('[value="custom"]');
       if (!option) { option = new Option('', 'custom'); fmBank.add(option); }
       option.textContent = picked.name;
+      option.hidden = option.disabled = false;
       fmBank.value = selectedFm = 'custom';
       reset();
     } catch (error) { status.textContent = error.message; }
@@ -376,7 +643,7 @@ export function setupSequencer($, audio) {
     try {
       const monaco = await loadMonacoRuntime();
       const language = installSequenceLanguage(monaco,scoreOptions);
-      host.hidden = !currentPath;
+      host.hidden = !currentPath || !!binary;
       editor = monaco.editor.create(host, {value:source.value, language, theme:'vs-dark', wordBasedSuggestions:'off',
         ariaLabel:'Sequence source', automaticLayout:true, minimap:{enabled:false}, scrollBeyondLastLine:false});
       markings = editor.createDecorationsCollection();
@@ -400,9 +667,30 @@ export function setupSequencer($, audio) {
     }
   }
   return {
+    exportWindow(withTrace) {
+      if (!currentPath) throw Error('Select a sequence first.');
+      if (withTrace && binary?.problem) throw Error('Inspection only · '+binary.problem);
+      const options = scoreOptions();
+      if (driver.checked) options.okiMode = 'driver';
+      const {bytes} = binary ?? assembleSongWithLines(source.value,options);
+      return {bytes,options,rom,voice:Number(voice.value),attenuation:Number(attenuation.value)};
+    },
+    setBinary(path,file) {
+      if (currentPath === path && binary?.bytes === file.bytes) return;
+      const inspection = inspectImage(file.bytes,file.mapping);
+      binary = {...file,...inspection,base:file.mapping.base};
+      currentPath = path;
+      source.disabled = source.hidden = host.hidden = true;
+      $('seqVersion').value = file.mapping.version;
+      updateVersion();
+      reset();
+    },
     setSource(path,text,edit) {
       onEdit = edit;
-      if (currentPath === path && source.value === text) return;
+      if (!binary && currentPath === path && source.value === text) return;
+      binary = null;
+      $('seqVersion').value = textVersion;
+      updateVersion();
       currentPath = path;
       source.disabled = !path;
       source.value = text;
@@ -416,7 +704,18 @@ export function setupSequencer($, audio) {
       }
       reset();
     },
-    positions:monitors.positions,
+    positions(voices,ticket,local) {
+      monitors.positions(voices);
+      if (!slots || !driverPort || ticket !== slots.ticket) return;
+      const busy = voices.reduce((mask,v,i)=>v.playing ? mask|(1<<i) : mask,0);
+      const before = slots.mask;
+      const handoff = local?.resumed && slots.slots.some((s,i)=>
+        (local.resumed & (1<<i)) && s.active!==s.saved);
+      if (local?.restarts.length) recordEffects(local.restarts);
+      const restarts = slots.poll(ticket,busy,local?.mask,local?.resumed);
+      if (restarts.length || slots.mask !== before) sendEffects(restarts);
+      else if (handoff) showOwners();
+    },
     setBanks(entries) {
       const selected = sampleBank.value;
       banks = new Map(entries);

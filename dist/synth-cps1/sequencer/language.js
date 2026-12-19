@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import {assembleSong} from './assembler.js';
-import {usesRelativeBranches} from './encoding.js';
+import {supportsCommand, usesRelativeBranches} from './encoding.js';
 import {slotOrder} from './song-header.js';
-import {readFm425Table} from './fm-audition.js';
+import {readFm200Table, readFm425Table} from './fm-audition.js';
 import {readOkiInstrumentTable} from './oki-phrase.js';
 
 const language = 'cps1-sequence';
@@ -13,27 +13,29 @@ const commands = new Map([
   ['TRACK', [['FM1–FM8 or OKI1–OKI4'], 'Start a track with its own labels.']],
   ['NOTE', [['note 1–31',duration], 'Play a note. Duration selects a table entry, in ticks.']],
   ['REST', [[duration], 'Wait using the active duration table.']],
-  ['TOGGLE_TABLE', [[], 'Toggle the duration table.']],
-  ['TOGGLE_TIE', [[], 'Toggle the tie flag. FM tie articulation is unverified.']],
-  ['NEXT_TABLE', [[], 'Use the alternate table for the next NOTE or REST.']],
+  ['TOGGLE_TABLE', [[], 'Switch between standard and triplet lengths for subsequent notes and rests.']],
+  ['TOGGLE_TIE', [[], 'Toggle the tie flag. 2.00 and 4.25 FM keep the next NOTE legato. OKI skips retrigger once in 1941, repeatedly in SF2CE until cleared.']],
+  ['NEXT_TABLE', [[], 'Use the dotted table once for the next NOTE or REST. In SF2CE, selectors 1 and 7 wait one driver update.']],
   ['TOGGLE_OCTAVE', [[], 'Toggle octave flag bit 3.']],
   ['NOTE_STATE', [[byte], 'Mask the old note flags with $97 and merge this byte.']],
   ['TEMPO', [['increment 0–65535'], 'Units of 1/256 tick per audition clock update (62.5 Hz).']],
-  ['GATE', [['factor 0–255'], 'FM gate ticks = floor(duration ticks × factor / 256).']],
-  ['VOL', [[byte], 'V4.25 FM preview uses 0–127 to adjust carrier TL.']],
+  ['GATE', [['factor 0–255'], 'FM gate ticks = floor(duration ticks × factor / 256). 2.00 and 4.25 FM default to GATE 0. Use TOGGLE_TIE to sustain. GATE 0 releases on the next update. No timed OKI stop in 1941 or SF2CE.']],
+  ['VOL', [[byte], 'V2.00 writes TL immediately. V4.25 FM uses 0–127 for carrier TL. Driver slots use 0–8 for OKI at default master (8 loudest).']],
   ['INSTR', [['index 0–255'], 'Select an instrument within this track.']],
   ['OCTAVE', [[byte], 'Select the octave using the low three bits.']],
   ['GLOBAL_TRANSPOSE', [[byte], 'Signed semitones for all FM tracks. $FF means −1.']],
   ['TRANSPOSE', [[byte], 'Signed track transpose. $FF means −1 semitone.']],
-  ['BEND', [[byte], 'V4.25 FM preview uses the upper six bits as signed 1/64-semitone steps. 128 lowers pitch by half a semitone. 0 restores pitch. Driver rounding is unverified.']],
-  ['PORTAMENTO', [[byte], 'Store the rate. Pitch slides are not yet rendered.']],
+  ['BEND', [[byte], '2.00 and 4.25 FM apply signed 1/256-semitone units at the next NOTE. 128 lowers pitch by half a semitone.']],
+  ['PORTAMENTO', [[byte], '2.00 and 4.25 FM slide by twice the rate in fractional pitch units per tick. 0 disables the slide.']],
   ['LOOP', [loop, 'Repeat from a local target. In 5.x use LOOP.L beyond 127 bytes.']],
   ['LOOP.L', [loop, 'Long backward loop for 5.x.']],
   ['LOOP_BREAK', [['slot 0–3','note state 0–255','label or address'], 'Jump on the last iteration and merge note state.']],
   ['GOTO', [['label or address'], 'Jump to a local label or 16-bit address.']],
   ['END', [[], 'End this track.']],
-  ['PAN', [[byte], 'V4.25 FM preview supports 0 left, 16 center and 32 right.']],
-  ['MASTER_VOL', [[byte], 'Store master volume. Audio scaling is unverified.']],
+  ['PAN', [[byte], '1941 FM: 0 mute, 64 left, 128 right, 192 both. Low bits OR into feedback/algorithm. 1941 OKI1–4 write FM1–4 pitch. SF2CE consumes PAN without changing output.']],
+  ['TL_BIAS', [[byte], 'SF2CE FM operator level offset on NOTE, weighted by the patch. OKI skips the byte.']],
+  ['SKIP_BYTE', [[byte], '1941 (2.00) reads one byte. No sound change observed.']],
+  ['MASTER_VOL', [[byte], '4.25 shares this level across tracks. Next FM attack adjusts carrier TL. Driver slots also apply it to OKI starts.']],
   ['DB', [[byte,'…'], 'Insert raw bytes into the track.']]
 ]);
 
@@ -47,7 +49,7 @@ export function suggestions(lines,index,prefix,options) {
   if (prefix.includes(';;')) return [];
   const relative = usesRelativeBranches(options.version);
   if (/^\s*[\w.]*$/.test(prefix)) {
-    return [...commands.keys()].filter(name=>name!=='LOOP.L'||relative).map(label=>{
+    return [...commands.keys()].filter(name=>supportsCommand(options.version,name) && (name!=='LOOP.L'||relative)).map(label=>{
       const help = commandHelp(label);
       return {label,detail:help.label,documentation:help.documentation};
     });
@@ -71,6 +73,10 @@ export function suggestions(lines,index,prefix,options) {
   }
   if (!/^INSTR\s+\d*$/.test(text)) return [];
   const fm = /^\s*TRACK\s+FM[1-8]\b/i.test(lines[first]);
+  if (fm && options.version==='2.00' && options.fmInstrumentTable)
+    return readFm200Table(options.fmInstrumentTable).map((record,i)=>({
+      label:String(i),detail:'FM · Alg '+(record[7]&7)+' · FB '+((record[7]>>3)&7)
+    }));
   if (options.version!=='4.25') return fm ? [{label:'0',detail:'Demo FM voice'}] : [];
   if (fm) return readFm425Table(options.fmInstrumentTable).map((record,i)=>({
     label:String(i),detail:'FM · Alg '+(record[5]&7)+' · FB '+((record[5]>>3)&7)
@@ -109,7 +115,7 @@ export function installSequenceLanguage(monaco,getOptions) {
     provideHover(model,pos) {
       const word = model.getWordAtPosition(pos);
       const name = word?.word.toUpperCase();
-      if (!commands.has(name) || model.getLineFirstNonWhitespaceColumn(pos.lineNumber)!==word.startColumn ||
+      if (!commands.has(name) || !supportsCommand(getOptions().version,name) || model.getLineFirstNonWhitespaceColumn(pos.lineNumber)!==word.startColumn ||
           model.getLineContent(pos.lineNumber)[word.endColumn-1]===':') return;
       const help = commandHelp(name);
       return {contents:[{value:'**'+help.label+'**'},{value:help.documentation}]};
@@ -120,7 +126,7 @@ export function installSequenceLanguage(monaco,getOptions) {
     provideSignatureHelp(model,pos) {
       const prefix = model.getLineContent(pos.lineNumber).slice(0,pos.column-1);
       const name = /^\s*([\w.]+)\s/.exec(prefix)?.[1].toUpperCase();
-      if (!commands.has(name) || prefix.includes(';;')) return;
+      if (!commands.has(name) || !supportsCommand(getOptions().version,name) || prefix.includes(';;')) return;
       const help = commandHelp(name);
       if (!help.parameters.length) return;
       const activeParameter = Math.min(prefix.split(',').length-1,help.parameters.length-1);
