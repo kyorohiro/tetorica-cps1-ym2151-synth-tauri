@@ -40,8 +40,11 @@ let finishOnEnd = false;
 const player = createSequenceApi({
   read:(path,kind)=>request({action:'read',path,kind}),
   prepare:bank=>request({action:'prepare',bank}),
-  write:(writes,commands,ticket,loops,retries,at)=>send({action:'write',writes,commands,ticket,loops,retries,at}),
+  leadMs:at=>request({action:'leadMs',at}),
+  write:(writes,commands,ticket,loops,retries,at,tiedLead,groupStop,oneShot,okiIdleGap,requests5,passTiming5)=>send({action:'write',writes,commands,ticket,loops,retries,at,tiedLead,groupStop,oneShot,okiIdleGap,requests5,passTiming5}),
   pause:paused=>send({action:'pause',paused}),
+  effect5:effect5=>send({action:'effect5',effect5}),
+  finishFm:at=>send({action:'finishFm',at}),
   stop(at){
     send({action:'stop',at});
     if (finishOnEnd) setTimeout(()=>{if(finishOnEnd && !player.active)postMessage({done:true});},0);

@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: BSD-3-Clause
 import {octaveOffset} from './encoding.js';
 
+// Magic Sword rotates the selected master byte twice, keeps a nibble,
+// then performs the final addition in an 8-bit register before CP 9.
+export function okiAttenuation350(volume,masterAttenuation) {
+  const code=((8-(volume ?? 8))+((masterAttenuation>>2)&15))&255;
+  return code<9 ? code : null;
+}
+
 // Empirical SF2CE mapping, see VERIFICATION.md. A rejected NOTE leaves
 // even a busy slot alone. Do not mask an out-of-range result into a start.
 export function okiAttenuation425(volume,master,fade=0) {
@@ -25,7 +32,8 @@ export function readOkiInstrumentTable(bytes) {
 export function previewOkiPhrase(version, state, table) {
   let phrase;
   if (version === '5.00' || version === '5.02') {
-    phrase = state.noteCode - 1 + octaveOffset(state.noteFlags);
+    phrase = (state.noteCode - 1 + octaveOffset(state.noteFlags)) & 127;
+    return {phrase,selectByte:128|phrase};
   } else {
     const instrument = state.instrument;
     if (instrument === null) return {reason:'Set INSTR to select a phrase'};

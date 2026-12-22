@@ -1,4 +1,4 @@
-import {postSequence,sequenceClock} from './timed-audio.js';
+import {postEffect5,postFmSequence,postSequence,sequenceClock,endOkiSequence} from './timed-audio.js';
 import {setupSequencer} from './sequencer/panel.js';
 import {arrangeVoiceSections} from './voice-tabs.js';
 import {setupSynthMenu} from '../synth/synth_menu.js';
@@ -39,7 +39,7 @@ for(const option of Array.from($('codeFile').options).slice(1)){
   if(!response.ok)throw Error('Could not load '+option.value);
   defaults.set(option.value,await response.text());
 }
-const sequences = new Map(await Promise.all(['duet','bass-and-drums','fm-bend'].map(async name => {
+const sequences = new Map(await Promise.all(['duet','bass-and-drums','fm-bend','oki-hit','fm-hit','mixed-hit'].map(async name => {
   const response = await fetch(new URL('./sequencer/'+name+'.seq', import.meta.url));
   if (!response.ok) throw Error('Could not load '+name+'.seq');
   return ['/sequences/'+name+'.seq', await response.text()];
@@ -280,16 +280,25 @@ let files;
 let pcmKeyboard=false;
 function sequenceAudio(positions) {
   let seqFm, seqStarting, seqPcm, seqRom, seqEpoch = 0, clock;
-  const frame=ms=>Number.isFinite(ms) ? (clock??=sequenceClock(context)).frame(ms) : undefined;
+  const frame=(ms,writes,okiIdleGap)=>Number.isFinite(ms) ? (clock??=sequenceClock(context)).frame(ms,writes,okiIdleGap) : undefined;
   return {
     frame,
     planned:ms=>clock?.planned(ms),
     renderFrame:()=>Math.round(context.currentTime*context.sampleRate),
+    leadMs(ms){
+      const target=clock?.planned(ms);
+      return Number.isFinite(target) && context.state==='running' ? target*1000/context.sampleRate-context.currentTime*1000 : 0;
+    },
     async prepare() {
       await startAudio();
       if (!seqFm) {
         seqStarting ??= createFmBusEndpoint(audio.buses.fm)
-          .then(endpoint => seqFm = endpoint).finally(() => { seqStarting = null; });
+          .then(endpoint => {
+            seqFm=endpoint;
+            endpoint.port.onmessage=({data})=>{
+              if(data.fmEffects5)positions?.([],data.ticket,{fmEffects5:data.fmEffects5});
+            };
+          }).finally(() => { seqStarting = null; });
         await seqStarting;
       }
       return seqFm.port;
@@ -299,6 +308,8 @@ function sequenceAudio(positions) {
       if (!seqPcm) {
         seqPcm = new AudioWorkletNode(context,'cps1-oki',{numberOfInputs:0,outputChannelCount:[2]});
         seqPcm.port.onmessage = ({data}) => {
+          if(data.retired!==undefined && data.epoch===seqEpoch)
+            seqFm?.port.postMessage({commands:[],fmEffect5:{retired:data.retired}});
           if (data.voices && data.epoch === seqEpoch) positions?.(data.voices,data.ticket,data.local);
         };
         seqPcm.connect(audio.buses.pcm);
@@ -320,10 +331,16 @@ function sequenceAudio(positions) {
       seqPcm.port.postMessage({commands:[byte]});
       return true;
     },
+    finishFm(ms) {
+      if(seqFm)postSequence(seqFm.port,{method:'allNotesOff'},frame(ms));
+    },
     stop(ms) {
       const at=clock?.frame(ms);
       if(seqFm)postSequence(seqFm.port,{method:'allNotesOff'},at);
-      if(seqPcm)postSequence(seqPcm.port,{commands:[0x78],epoch:++seqEpoch},at);
+      if(seqPcm){
+        if(!Number.isFinite(at))seqEpoch++;
+        endOkiSequence(seqPcm.port,at,seqEpoch);
+      }
       clock?.reset();
     }
   };
@@ -335,7 +352,25 @@ const codeAudio = sequenceAudio((voices,ticket,local)=>{
     worker?.postMessage({okiReport:{ticket,busy,local}});
   }
 });
-let codePorts;
+let codePorts, sequencePoll=0;
+// After a UI stall the worker request can overtake queued OKI reports.
+// Wait for the same port to forward current status before replying.
+function pollSequenceOki(port) {
+  const poll=++sequencePoll;
+  return new Promise(resolve=>{
+    const timeout=setTimeout(done,32);
+    function done(){
+      clearTimeout(timeout);
+      port.removeEventListener('message',receive);
+      resolve();
+    }
+    function receive({data}){
+      if(data.sequencePolled===poll)done();
+    }
+    port.addEventListener('message',receive);
+    port.postMessage({sequencePoll:poll});
+  });
+}
 function stopCodeSequence(ms) {
   codePorts = null;
   codeAudio.pause(false);
@@ -346,17 +381,24 @@ async function handleSequence(id, data) {
   try {
     let value;
     if (action === 'read') value = files.readSequenceFile(data.path,data.kind);
+    else if (action === 'leadMs') {
+      if(codePorts && codeAudio.leadMs(data.at)<=0)await pollSequenceOki(codePorts.oki);
+      value=codeAudio.leadMs(data.at);
+    }
     else if (action === 'prepare') {
       const [fm,oki] = await Promise.all([codeAudio.prepare(),codeAudio.prepareOki(data.bank)]);
       if (id !== runId) return;
       codePorts = {fm,oki};
     } else if (action === 'stop') stopCodeSequence(data.at);
+    else if (action === 'finishFm') codeAudio.finishFm(data.at);
     else if (action === 'pause') codeAudio.pause(data.paused);
+    else if (action === 'effect5' && codePorts) {
+      postEffect5(codePorts.fm,codePorts.oki,data.effect5);
+    }
     else if (action === 'write' && codePorts) {
-      const at=codeAudio.frame(data.at);
-      if (data.writes.length) postSequence(codePorts.fm,data.writes.map(({register,value}) =>
-        ({method:'writeRegister',args:[register,value]})),at);
-      if (data.commands.length || data.loops) postSequence(codePorts.oki,{commands:data.commands,ticket:data.ticket,loops:data.loops,retries:data.retries},at);
+      const at=codeAudio.frame(data.at,data.writes,data.okiIdleGap);
+      if (data.writes.length) postFmSequence(codePorts.fm,data.writes,at,data.commands,data.at,data.tiedLead);
+      if (data.commands.length || data.loops) postSequence(codePorts.oki,{commands:data.commands,ticket:data.ticket,loops:data.loops,retries:data.retries,groupStop:data.groupStop,oneShot:data.oneShot,requests5:data.requests5,passTiming5:data.passTiming5},at);
     }
     if (request && id === runId) worker?.postMessage({sequenceReply:request,value});
   } catch (error) {

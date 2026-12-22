@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-import {controls, settings, supportsCommand, usesRelativeBranches} from './encoding.js';
+import {lateControls, controls, settings, supportsCommand, usesRelativeBranches} from './encoding.js';
 
 import {slotOrder, songHeaderSize} from './song-header.js';
 
@@ -9,6 +9,7 @@ for (const [op, name] of controls.entries()) operations.set(name, op);
 for (const [i, name] of settings.entries()) {
   if (name) operations.set(name, 0x18 + i);
 }
+for (const [i,name] of lateControls.entries()) operations.set(name,0x1b+i);
 operations.set('END', 0x17);
 operations.set('SKIP_BYTE', 0x19);
 operations.set('TL_BIAS', 0x19);
@@ -72,10 +73,8 @@ function assembleLines(lines, version, base, lineOffset, sourceLines) {
         expect(name === 'GOTO' ? 1 : 3);
         if (name === 'GOTO') data.push(0x16);
         else data.push((counted ? 0x0e : 0x12) + number(args[0], 3), number(args[1], 255));
-        const short = relative && name === 'LOOP';
-        branches.push({offset: data.length, short, counted, target: args.at(-1), lineNumber});
-        data.push(0);
-        if (!short) data.push(0);
+        branches.push({offset: data.length, target: args.at(-1), lineNumber});
+        data.push(0,0);
       } else {
         if (!supportsCommand(version,name)) throw Error(name+' is unavailable in driver '+version);
         const op = operations.get(name);
@@ -93,19 +92,11 @@ function assembleLines(lines, version, base, lineOffset, sourceLines) {
 
     for (const branch of branches) {
       lineNumber = branch.lineNumber;
-      const {target, offset, short} = branch;
+      const {target, offset} = branch;
       if (identifier.test(target) && !labels.has(target)) throw Error('Unknown label: ' + target);
       const address = labels.has(target) ? labels.get(target) & 0xffff : number(target, 65535);
-      const next = base + offset + (short ? 1 : 2);
-      if (short) {
-        const distance = (next - address) & 0xffff;
-        if (distance > 127) throw Error('Short loop target out of range; use LOOP.L for a longer backward branch');
-        data[offset] = distance;
-      } else {
-        const value = relative ? (address - next) & 0xffff : address;
-        if (branch.counted && relative && value < 0x8000) throw Error('Long loop requires a negative displacement');
-        [data[offset], data[offset + 1]] = word(value);
-      }
+      const next = base + offset + 2;
+      [data[offset], data[offset + 1]] = word(relative ? (address - next) & 0xffff : address);
     }
   } catch (error) {
     throw new SyntaxError('Line ' + lineNumber + ': ' + error.message);
@@ -129,6 +120,7 @@ function buildSong(source, {version, base = 0} = {}, sourceLines) {
   if (!Number.isInteger(base) || base < 0 || base + songHeaderSize > 0xffff)
     throw RangeError('Song header and first track must fit in the 16-bit address space');
   const header = new Uint8Array(songHeaderSize);
+  let hasPriority=false;
   const bodies = [];
   let length = header.length;
   let section;
@@ -148,6 +140,13 @@ function buildSong(source, {version, base = 0} = {}, sourceLines) {
   const lines = source.split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
     const text = line.split(';;', 1)[0].trim();
+    if (version==='3.50' && /^PRIORITY(?:\s|$)/i.test(text)) {
+      if (section || hasPriority) throw SyntaxError('Line '+(index+1)+': use PRIORITY once before TRACK');
+      try { header[0]=number(text.slice(8).trim(),127); }
+      catch(error) { throw SyntaxError('Line '+(index+1)+': '+error.message); }
+      hasPriority=true;
+      continue;
+    }
     if (/^TRACK(?:\s|$)/i.test(text)) {
       finishSection();
       const slot = text.slice(5).trim().toUpperCase();

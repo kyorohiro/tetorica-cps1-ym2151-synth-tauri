@@ -7,10 +7,14 @@ export const controls = [
 ];
 export const settings = ['PAN', null, 'MASTER_VOL', null, null, null, null, null];
 
-// The two measured programs dispatch $19 to different handlers.
+// $1B–1F exist in the two measured 5.x tables. Keep skipped bytes
+// distinct so that a disassembled track can be reassembled exactly.
+export const lateControls = ['VIB_DEPTH','SKIP_1C','VIB_RATE','VIB_FLAGS','SKIP_1F'];
 export function supportsCommand(version,name) {
-  if (name === 'TL_BIAS') return version === '4.25';
-  if (name === 'SKIP_BYTE') return version === '2.00';
+  if (name==='PRIORITY') return version==='3.50';
+  if (lateControls.includes(name)) return usesRelativeBranches(version);
+  if (name === 'TL_BIAS') return version === '3.50' || version === '4.25';
+  if (name === 'SKIP_BYTE') return version === '2.00' || usesRelativeBranches(version);
   if (name === 'MASTER_VOL') return version !== '2.00';
   return true;
 }
@@ -20,6 +24,11 @@ export function usesRelativeBranches(version) {
   return version === '5.00' || version === '5.02';
 }
 
-export function octaveOffset(noteFlags) {
-  return 12 * ((noteFlags & 7) + ((noteFlags & 8) ? 2 : 0));
+export function octaveOffset(noteFlags, octave = noteFlags & 7) {
+  return ((12 * octave) & 255) + ((noteFlags & 8) ? 24 : 0);
+}
+
+export function durationTable(flags, late) {
+  if (flags & 0x10) return late && (flags & 0x20) ? 3 : 2;
+  return flags & 0x20 ? 0 : 1;
 }

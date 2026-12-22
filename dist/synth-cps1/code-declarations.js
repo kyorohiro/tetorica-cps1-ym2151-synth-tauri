@@ -9,8 +9,8 @@ interface Cps1Options {
   okiMode?:'manual'|'driver'; sampleBank?:Uint8Array; voice?:1|2|3|4; attenuation?:number;
 }
 interface Cps1TrackState {
-  pc:number; tick:number; wait:number; gate:number; gateFactor:number; noteFlags:number;
-  noteCode:number|null; ended:boolean; loops:({pc:number;remaining:number}|null)[];
+  pc:number; tick:number; wait:number; gate:number; gateFactor:number; noteFlags:number; fmOctave?:number;
+  noteCode:number|null; ended:boolean; loops:({pc:number;counter?:number;remaining:number}|null)[];
   tempoRaw:number|null; instrument:number|null; volume:number|null; pan:number|null;
   globalTransposeRaw:number|null; transposeRaw:number|null; bendRaw:number|null;
   portamentoRate:number|null; masterVolume:number|null; tlBias:number|null;
@@ -18,18 +18,24 @@ interface Cps1TrackState {
 interface Cps1Write {register:number;value:number}
 type Cps1Frame = {tick:number;tickComplete:boolean;instructions:{pc:number;slot:Cps1Slot;mnemonic:string;okiAttenuation?:number|null;okiTrigger?:number;bytes:number[];operands:unknown[]}[];
     gateReleases:{tick?:number;slot:Cps1Slot;notePc:number;noteTick:number;write:Cps1Write}[]};
+interface Cps1EffectSequence {voice:number;sequence:true;priority:number;pc?:number;phrase?:number;attenuation?:number;loop:false}
 interface Cps1Effect {voice:number;phrase:number;priority:number;loop:boolean;attenuation:number}
-interface Cps1Fade {command:0xf8|0xf9|null;speed:number;active:boolean;phase:number;fm:number;oki:number}
+interface Cps1Fade {command:0xf8|0xf9|null;speed:number;active:boolean;phase:number;fm?:number;oki?:number;gain?:number}
+interface Cps1MusicTempo5 {raw:number;adjust:number;offset:number;effective:number}
 interface Cps1Song {
-  /** 4.25 driver mode. $F8 fade in, $F9 fade out, speed 0 cancels. */
+  /** 5.x driver host $FA. Replace the music tempo adjustment (0–255). Zero clears it. */
+  setTempoAdjust(value:number):Cps1MusicTempo5;
+  /** Driver $F8 fade in, $F9 fade out. Speed 0 clears in 4.25. In 5.x it holds fade-in or drops fade-out gain to zero. */
   fade(command:0xf8|0xf9,speed:number):Cps1Fade;
-  /** 2.00 and 4.25 driver slots. Returns true for immediate starts. */
+  /** Driver slots. In 5.x true means queued. Check getState().effects5 for confirmed ownership. */
   effect(voice:1|2|3|4,phrase:number,options?:{priority?:number;loop?:boolean;attenuation?:number}):boolean;
+  /** 5.x driver slots. Trigger a finite FM-only or OKI-only score with priority 1–127. */
+  triggerSequence(source:Cps1Source|Uint8Array,priority?:number):void;
   stopEffects(voice?:1|2|3|4):void;
   play():Promise<void>; pause():void; resume():void; stop():void; reset():void;
   step():Promise<Cps1Frame|null>;
   stepInstruction():Promise<Cps1Frame|null>;
-  getState():{fade?:Cps1Fade;oki?:{savedBusyMask:number|null;busyMask:number;effectMask:number;slots:{priority:number;active:Cps1Effect|null;saved:Cps1Effect|null}[]};tick:number|null;status:string;ended:boolean;fault:{slot:string;pc:number;message:string}|null;tracks:Partial<Record<Cps1Slot,Cps1TrackState>>};
+  getState():{musicTempo5?:Cps1MusicTempo5;fmEffects5?:{channel:number;priority:number;pc?:number}[];effects5?:(Cps1Effect|Cps1EffectSequence)[];fade?:Cps1Fade;oki?:{savedBusyMask:number|null;busyMask:number;effectMask:number;slots:{priority:number;pending?:boolean;active:Cps1Effect|null;saved:Cps1Effect|null}[]};tick:number|null;status:string;ended:boolean;fault:{slot:string;pc:number;message:string}|null;tracks:Partial<Record<Cps1Slot,Cps1TrackState>>};
   getTrace():{tick:number;timeMs:number;slot:Cps1Slot|'MSM6295'|'Driver';pc:number|null;mnemonic:string;writes:Cps1Write[];commands:number[]}[];
 }
 declare const cps1: {sequence:{

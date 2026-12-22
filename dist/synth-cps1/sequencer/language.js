@@ -2,7 +2,7 @@
 import {assembleSong} from './assembler.js';
 import {supportsCommand, usesRelativeBranches} from './encoding.js';
 import {slotOrder} from './song-header.js';
-import {readFm200Table, readFm425Table} from './fm-audition.js';
+import {readFm32Table, readFm425Table} from './fm-audition.js';
 import {readOkiInstrumentTable} from './oki-phrase.js';
 
 const language = 'cps1-sequence';
@@ -10,32 +10,38 @@ const loop = ['slot 0–3','count 0–255','label or address'];
 const duration = 'duration 1–7';
 const byte = 'byte 0–255';
 const commands = new Map([
+  ['PRIORITY', [['0–127'], '3.50 header before TRACK. 0 selects music, 1–127 select priority effects. Changes FM master attenuation.']],
   ['TRACK', [['FM1–FM8 or OKI1–OKI4'], 'Start a track with its own labels.']],
   ['NOTE', [['note 1–31',duration], 'Play a note. Duration selects a table entry, in ticks.']],
   ['REST', [[duration], 'Wait using the active duration table.']],
   ['TOGGLE_TABLE', [[], 'Switch between standard and triplet lengths for subsequent notes and rests.']],
-  ['TOGGLE_TIE', [[], 'Toggle the tie flag. 2.00 and 4.25 FM keep the next NOTE legato. OKI skips retrigger once in 1941, repeatedly in SF2CE until cleared.']],
-  ['NEXT_TABLE', [[], 'Use the dotted table once for the next NOTE or REST. In SF2CE, selectors 1 and 7 wait one driver update.']],
+  ['TOGGLE_TIE', [[], 'Toggle the tie flag. FM tracks keep the next NOTE legato. OKI skips retrigger once in 1941, repeatedly in SF2CE and 5.x until cleared.']],
+  ['NEXT_TABLE', [[], 'Use the dotted table for one NOTE or REST. With triplets active, 5.x uses table 3 instead. In SF2CE and 5.x, dotted selectors 1 and 7 wait one driver update.']],
   ['TOGGLE_OCTAVE', [[], 'Toggle octave flag bit 3.']],
   ['NOTE_STATE', [[byte], 'Mask the old note flags with $97 and merge this byte.']],
-  ['TEMPO', [['increment 0–65535'], 'Units of 1/256 tick per audition clock update (62.5 Hz).']],
-  ['GATE', [['factor 0–255'], 'FM gate ticks = floor(duration ticks × factor / 256). 2.00 and 4.25 FM default to GATE 0. Use TOGGLE_TIE to sustain. GATE 0 releases on the next update. No timed OKI stop in 1941 or SF2CE.']],
-  ['VOL', [[byte], 'V2.00 writes TL immediately. V4.25 FM uses 0–127 for carrier TL. Driver slots use 0–8 for OKI at default master (8 loudest).']],
+  ['TEMPO', [['increment 0–65535'], 'Units of 1/256 tick per audition clock update (5.x 62.422 Hz, earlier previews 62.5 Hz).']],
+  ['GATE', [['factor 0–255'], 'FM through 4.25 rounds down to ticks and releases GATE 0 on the next update. 5.x multiplies the fractional wait by factor/256. Zero disables timed release. No timed OKI stop in 1941, SF2CE or 5.x.']],
+  ['VOL', [[byte], 'V2.00 writes TL immediately. 3.50, 4.25 and 5.x use 0–127 for carrier TL at NOTE. Driver slots use 0–8 for OKI at default master (8 loudest).']],
   ['INSTR', [['index 0–255'], 'Select an instrument within this track.']],
-  ['OCTAVE', [[byte], 'Select the octave using the low three bits.']],
+  ['OCTAVE', [[byte], 'Select the FM octave. 2.00, 3.50 and 4.25 store the semitone offset separately.']],
   ['GLOBAL_TRANSPOSE', [[byte], 'Signed semitones for all FM tracks. $FF means −1.']],
   ['TRANSPOSE', [[byte], 'Signed track transpose. $FF means −1 semitone.']],
-  ['BEND', [[byte], '2.00 and 4.25 FM apply signed 1/256-semitone units at the next NOTE. 128 lowers pitch by half a semitone.']],
-  ['PORTAMENTO', [[byte], '2.00 and 4.25 FM slide by twice the rate in fractional pitch units per tick. 0 disables the slide.']],
-  ['LOOP', [loop, 'Repeat from a local target. In 5.x use LOOP.L beyond 127 bytes.']],
-  ['LOOP.L', [loop, 'Long backward loop for 5.x.']],
-  ['LOOP_BREAK', [['slot 0–3','note state 0–255','label or address'], 'Jump on the last iteration and merge note state.']],
+  ['BEND', [[byte], 'FM tracks apply signed 1/256-semitone units at the next NOTE. 128 lowers pitch by half a semitone.']],
+  ['PORTAMENTO', [[byte], 'FM tracks slide by twice the rate in fractional pitch units per driver update. A rest skips one step. 0 disables the slide. 5.x wraps the doubled rate to a byte, so 128 also disables it.']],
+  ['LOOP', [loop, 'Repeat from a local target. 5.x uses a 16-bit relative target.']],
+  ['LOOP.L', [loop, 'Alias for LOOP in 5.x.']],
+  ['LOOP_BREAK', [['slot 0–3','note state 0–255','label or address'], 'At counter 1, clear the slot, merge note flags and jump.']],
   ['GOTO', [['label or address'], 'Jump to a local label or 16-bit address.']],
   ['END', [[], 'End this track.']],
-  ['PAN', [[byte], '1941 FM: 0 mute, 64 left, 128 right, 192 both. Low bits OR into feedback/algorithm. 1941 OKI1–4 write FM1–4 pitch. SF2CE consumes PAN without changing output.']],
-  ['TL_BIAS', [[byte], 'SF2CE FM operator level offset on NOTE, weighted by the patch. OKI skips the byte.']],
-  ['SKIP_BYTE', [[byte], '1941 (2.00) reads one byte. No sound change observed.']],
-  ['MASTER_VOL', [[byte], '4.25 shares this level across tracks. Next FM attack adjusts carrier TL. Driver slots also apply it to OKI starts.']],
+  ['PAN', [[byte], '1941 FM: 0 mute, 64 left, 128 right, 192 both. Low bits OR into feedback/algorithm. 1941 OKI1–4 write FM1–4 pitch. 3.50, 4.25 and 5.x skip this operand.']],
+  ['TL_BIAS', [[byte], '3.50 and 4.25 FM operator level offset on NOTE, weighted by the patch. 4.25 OKI skips the byte.']],
+  ['SKIP_BYTE', [[byte], '2.00 and 5.x consume the $19 operand without a sound change.']],
+  ['VIB_DEPTH', [[byte], '5.x software vibrato depth table index (low 7 bits).']],
+  ['VIB_RATE', [[byte], '5.x software vibrato phase increment.']],
+  ['VIB_FLAGS', [[byte], '5.x clears bit 0 then ORs the full operand into the flags.']],
+  ['SKIP_1C', [[byte], '5.x skips one operand at $1C. No tremolo in the measured handler.']],
+  ['SKIP_1F', [[byte], '5.x skips one operand at $1F.']],
+  ['MASTER_VOL', [[byte], '3.50, 4.25 and 5.x share this level across tracks. Next FM attack adjusts carrier TL. Driver slots also apply it to OKI starts.']],
   ['DB', [[byte,'…'], 'Insert raw bytes into the track.']]
 ]);
 
@@ -49,7 +55,9 @@ export function suggestions(lines,index,prefix,options) {
   if (prefix.includes(';;')) return [];
   const relative = usesRelativeBranches(options.version);
   if (/^\s*[\w.]*$/.test(prefix)) {
-    return [...commands.keys()].filter(name=>supportsCommand(options.version,name) && (name!=='LOOP.L'||relative)).map(label=>{
+    const headerFree=options.version==='3.50' && !lines.some((line,i)=>
+      (i<index && /^\s*TRACK\b/i.test(line)) || (i!==index && /^\s*PRIORITY\b/i.test(line)));
+    return [...commands.keys()].filter(name=>(name!=='PRIORITY'||headerFree) && supportsCommand(options.version,name) && (name!=='LOOP.L'||relative)).map(label=>{
       const help = commandHelp(label);
       return {label,detail:help.label,documentation:help.documentation};
     });
@@ -73,11 +81,11 @@ export function suggestions(lines,index,prefix,options) {
   }
   if (!/^INSTR\s+\d*$/.test(text)) return [];
   const fm = /^\s*TRACK\s+FM[1-8]\b/i.test(lines[first]);
-  if (fm && options.version==='2.00' && options.fmInstrumentTable)
-    return readFm200Table(options.fmInstrumentTable).map((record,i)=>({
+  if (fm && (options.version==='2.00' || options.version?.startsWith('5.')) && options.fmInstrumentTable)
+    return readFm32Table(options.fmInstrumentTable).map((record,i)=>({
       label:String(i),detail:'FM · Alg '+(record[7]&7)+' · FB '+((record[7]>>3)&7)
     }));
-  if (options.version!=='4.25') return fm ? [{label:'0',detail:'Demo FM voice'}] : [];
+  if (options.version!=='4.25' && !(fm && options.version==='3.50' && options.fmInstrumentTable)) return fm ? [{label:'0',detail:'Demo FM voice'}] : [];
   if (fm) return readFm425Table(options.fmInstrumentTable).map((record,i)=>({
     label:String(i),detail:'FM · Alg '+(record[5]&7)+' · FB '+((record[5]>>3)&7)
   }));
