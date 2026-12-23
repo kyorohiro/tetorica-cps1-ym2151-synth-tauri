@@ -1,5 +1,5 @@
 {
-  "archive": "tetorica_cps1_synth_0.1.13-web.1_itch.zip",
+  "archive": "tetorica_cps1_synth_0.1.15_itch.zip",
   "files": {
     "LICENSE": "2d2e9213c170a9866c616fa85b6da993a6724e10befc61f468ed9bfb84c4691c",
     "generated/ym2151_wasm.js": "af5a868e22086724acc0ccf14b19fe37485e8117f2364ded1103d76667189304",
@@ -277,7 +277,7 @@
     "playground/vendor/es-module-lexer-LICENSE": "8a4b6c44eebfb026d23719a348145a661a555568dbfdc11618ff2d0dd9306b00",
     "playground/vendor/fflate-LICENSE": "0a1df3a083d0c010560aa342e87959c8c1070e6fd54545741f083f22d0c8b551",
     "playground/vendor/fflate.js": "b7ca4450b19559a1d50eb381adcee94b82449674be4cd17789d9beba7e6122a1",
-    "synth-cps1/README.md": "a00ec06b35ae2faccee9c20061a828f707e1e782d153e6a68b8b7d00cd2d3646",
+    "synth-cps1/README.md": "db48b203ffc25a8a6d1aa483dfd34813e4a206500b3c7d37d9f79bfd027acb7e",
     "synth-cps1/REFERENCES.md": "36a95c8d632362aa93268f511a674d03753928b78373d247c2928403a8d13741",
     "synth-cps1/audio-bank.js": "63fe01b50bc207687f9c0012dbca895e88ce905aa14c8d569b9750947b883392",
     "synth-cps1/code-declarations.js": "318a7cbe24b77514a59737bb0157a0dafab34d7780fc24c9991760d297b1031f",
@@ -294,7 +294,7 @@
     "synth-cps1/index.html": "89b67ea0281430de6f1e35ec5ea2b78fa497db955a0d8f291fe53b7929665f01",
     "synth-cps1/kit.js": "aa9c8f3b116c65f0df7111871379a08f691d33c8c532bdf424d5f118428ad1f7",
     "synth-cps1/llms.txt": "c37e8a3206a1c49474aec4b00314bb31fac292129f2a01ebfd6eabad4385c578",
-    "synth-cps1/oki-worklet.js": "ed165e3d67f02134eb326bed83b45c22dbc66237b572eeb1b929358c62f856da",
+    "synth-cps1/oki-worklet.js": "eb9bb3833fd531b593e9b73775c56e2a682fc652fa2a68e98f729bda18a21a89",
     "synth-cps1/opm.js": "0c252fbce29e9497624623bec2df8b530eb5b813e91cf5ceaaa789d87bb299f6",
     "synth-cps1/pcm-performance.js": "e3167601e009a5c5fa4c6b80be716fb5da7f719fe15e10c21455508a5b79cfb7",
     "synth-cps1/preset-driver.js": "6676fe5db63a3f75c11f6040c5441ffa6b89bbeb1bfcefab7d00501fdfba6068",
@@ -344,7 +344,7 @@
     "synth-cps1/song-samples.js": "a454723514fb6d509349a4f113d0c91bcc90d30cca203ae433c65f52fe3b71c3",
     "synth-cps1/song-worklet.js": "0fb1b86925e078262ab00e3a459524ccfbe5e353d27c399cf2ac890810e906d3",
     "synth-cps1/synth.css": "3bb19d81198b5a08e0fccb795b70eddde690eaaeaa30dc9a70d6b4500889ba85",
-    "synth-cps1/synth.js": "f83955a634004809b56dc6a7a37ae28588d7eb65c649391e190a503c1308e8dc",
+    "synth-cps1/synth.js": "56eca9d137b7262edcc4d760e48caf70bc6f8e9675047ac7f9ed542f4f3c4b54",
     "synth-cps1/tetorica-cps1.d.ts": "a94631d489aff4bbacbf2f32885d0a072d5083b2b1aeb605cd05d6afb7f97793",
     "synth-cps1/timed-audio.js": "d780fe07ac0d20b2f0c452f9b104d6c43e7a669c8ea68b30a3b77b8e598fddc7",
     "synth-cps1/timed-plan.js": "4e2e66c74c1d74a1ff15d8a51068fe07be20544f0702396c5c78483464902ab2",
@@ -368,6 +368,6 @@
     "third_party/mame-okim6295/LICENSE": "951803c525415c349f53adab1fde00c49b242e981f1242931140791c18b72176",
     "third_party/mame-okim6295/README.md": "c4f3c0182f7cce78f053932f700695d6a1f0cf3be2c094a2df9c4f33cb601d83"
   },
-  "sha256": "dba8cf1a5feeb866341bc5421c9e1b364987862d90ee450fb6bb528456280a17",
-  "version": "sha256-dba8cf1a5fee"
+  "sha256": "72a647f250ca599064e69582c9e68e1fb80cb72dd255eb36ff862d6dafcb0641",
+  "version": "sha256-72a647f250ca"
 }
