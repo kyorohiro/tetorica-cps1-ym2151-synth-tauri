@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
+import {createOkiAuditionRom} from './sequencer/oki-audition.js';
+import {duetTable} from './sequencer/dispatch.js';
+import {encodeAdpcmMap,decodeAdpcmMap} from './sequencer/adpcm-table.js';
+import {samples} from './kit.js';
 import {presetDriver} from './preset-driver.js';
 import {revisions} from './sequencer/encoding.js';
 import {demoFmBank,demoLfoBank,readFm32Table,readFm425Table} from './sequencer/fm-audition.js';
@@ -47,9 +51,10 @@ function validateVoice(patch,validator) {
 import {setupSynthMonacoEditor} from '../synth/synth_monaco_editor.js';
 import {cps1Declarations} from './code-declarations.js';
 
-export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,resetCreator,inspector,panel,keyMasks,loadPreset,defaultBank,defaults,initialCode,store,draft,applyBank,stop,playSong,stopSong,openFiles}) {
+export function setupFiles({showSnippet,sequencer,sequences,resetCreator,inspector,panel,keyMasks,loadPreset,defaultBank,defaults,initialCode,store,draft,applyBank,stop,playSong,stopSong,openFiles}) {
   let files=new Map(),folders=[],selected=entry,editor=entry,activeBank,presetChannel=null,opmBank=null,revision=0;
   let pending=new Map(),editPath=null,saveTimer;
+  let adpcm;
   let sequence = '/sequences/duet.seq';
   const songBanks=new WeakMap();
   const initial=inspector.read(), history=[];
@@ -95,6 +100,13 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     const v=files.get(path);if(!v)return;
     selected=path;opmBank=null;
     if(['channel','voice','opm'].includes(v.kind)){editPath=path;presetChannel=null;}
+    if(v.kind==='adpcmTable'){
+      document.querySelector('[data-tab="sequence"]').click();
+      adpcm={...adpcm,table:path};
+      syncAdpcm();
+      sequencer.openAdpcmFile();
+      persist();
+    }
     if(v.kind==='fmTable') {
       document.querySelector('[data-tab="sequence"]').click();
       sequencer.openFmFile(path);
@@ -175,7 +187,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     });
   }
   function expandFm(docs,path,bytes,dirs=[]) {
-    const prefix='/presets/v4.25';
+    const prefix=path.endsWith('.bin')?'/presets/v4.25':'/presets/sequence';
     if(docs.has('/presets')||docs.has(prefix))throw Error('FM preset folder is occupied.');
     const name=base(path).replace(/\.(bin|json)$/i,'');
     let folder=prefix+'/'+name;
@@ -213,15 +225,15 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
   }
   const fmPresets={
     refs:folder=>presetRefs(files,folder),
-    compile:file=>compileMap(file.refs,files,currentVoice,file.bytes),
+    compile:(file,version)=>compileMap(file.refs,files,currentVoice,file.bytes,version),
     writeMap(path,refs,folder){
       if(!path||files.get(path)?.bytes){
-        if(files.has('/fm-tables')||files.has('/fm-tables/v4.25'))throw Error('FM table folder is occupied.');
+        if(files.has('/fm-tables'))throw Error('FM table folder is occupied.');
         const stem=base(folder)||'presets';
-        path=nextPath(i=>'fm-tables/v4.25/'+stem+(i?' '+i:'')+'.json');
+        path=nextPath(i=>'fm-tables/'+stem+(i?' '+i:'')+'.json');
       }
       remember();
-      const file={kind:'fmTable',version:'4.25',refs};
+      const file={kind:'fmTable',version:'shared',refs};
       selected=path;
       editFile(path,file);
       sequencer.updateFmFile(path,file);
@@ -229,13 +241,54 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
       return path;
     },
   };
+  // Older cassettes used a private audition ROM and a hard-coded table.
+  // Materialize both without overwriting a user file or directory.
+  function addAdpcmFiles(docs,dirs=[]) {
+    function insert(folder,ext,value){
+      const prefix=docs.has('/'+folder)?'/':'/'+folder+'/';
+      for(let i=0;;i++){
+        const path=prefix+'duet'+(i?' '+i:'')+ext;
+        if(dirs.some(p=>inside(p,path))||[...docs.keys()].some(p=>inside(p,path)))continue;
+        if(value.kind==='bank')value.name=base(path);
+        docs.set(path,value);
+        return path;
+      }
+    }
+    const names=Array(12).fill('');
+    samples.forEach((name,i)=>names[i]=name);
+    names[11]=samples[0];
+    const rom=insert('banks','.rom',{kind:'bank',name:'duet.rom',names,voiceSamples:[0,1,2,3],bytes:createOkiAuditionRom()});
+    const table=insert('adpcm-tables','.json',{kind:'adpcmTable',bytes:duetTable.slice()});
+    return {rom,table};
+  }
+  const adpcmActions={
+    select(rom,table){adpcm={rom,table};persist();},
+    write(path,bytes,name='mapping'){
+      if(!path){
+        if(files.has('/adpcm-tables'))throw Error('ADPCM table folder is occupied.');
+        const stem=name.replace(/\.bin$/i,'').replace(/[\x00-\x1f\\<>:"|?*\/]/g,'_')||'mapping';
+        path=checkPath(nextPath(i=>'adpcm-tables/'+stem+(i?' '+i:'')+'.json'));
+      }
+      remember();
+      selected=path;
+      adpcm={...adpcm,table:path};
+      editFile(path,{kind:'adpcmTable',bytes});
+      syncAdpcm();
+      tree();
+    }
+  };
+  function syncAdpcm(){
+    if(files.get(adpcm.rom)?.kind!=='bank')adpcm={...adpcm,rom:items('bank')[0]?.[0]??''};
+    if(files.get(adpcm.table)?.kind!=='adpcmTable')adpcm={...adpcm,table:''};
+    sequencer.setAdpcmFiles(items('bank'),items('adpcmTable'),adpcm,adpcmActions);
+  }
   function render() {
     sequencer.setFmFiles(items('fmTable'),writeFm,fmPresets);
     renderSequences();
     renderPresets();
     tree();
     const banks=items('bank');
-    onBanksChanged(banks);
+    syncAdpcm();
     el('romList').replaceChildren(...banks.map(([path])=>new Option(base(path),path)));
     el('romList').value=activeBank??'';
     el('romList').disabled=!banks.length;
@@ -345,7 +398,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     }
   },true);
   function capture(){
-    return {sequence,sequenceVersion:1,fmTablesVersion:1,liveExamplesVersion:3,starterBanksVersion:1,files:new Map(files),folders:[...folders],selected,editor,activeBank,presetChannel,editPath,pending:new Map(pending)};
+    return {adpcm,sequence,sequenceVersion:1,fmTablesVersion:1,liveExamplesVersion:3,starterBanksVersion:1,files:new Map(files),folders:[...folders],selected,editor,activeBank,presetChannel,editPath,pending:new Map(pending)};
   }
   function remember(extra={}){history.push({...capture(),...extra});if(history.length>20)history.shift();}
   function nextPath(make,start=0,pendingFiles) {
@@ -364,7 +417,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     remember();
     if(action==='folder'){folders.push(path);selected=path;}
     if(action==='sequence'){
-      files.set(path,{kind:'sequence',text:'TRACK FM1\n    INSTR 0\n    GATE 255\n    NOTE 13, 1\n    END\n'});
+      files.set(path,{kind:'sequence',text:'TRACK FM1\n    INSTR 0\n    VOL 127\n    GATE 255\n    NOTE 13, 1\n    END\n'});
       open(path);
     }
     if(action==='code'){files.set(path,{kind:'code',text:''});open(path);}
@@ -387,6 +440,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
       const refs=file.refs.map(ref=>typeof ref==='string'?moved(ref):{...ref,path:moved(ref.path)});
       files.set(path,{...file,refs});
     }
+    if(!copy)adpcm={rom:adpcm.rom&&moved(adpcm.rom),table:adpcm.table&&moved(adpcm.table)};
     folders=nextFolders;
     if(!to && !copy)stopSong();
     const bank=moved(activeBank);
@@ -396,7 +450,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     const nextEditor=moved(editor)??items('code')[0]?.[0]??null;
     if(nextEditor!==editor)script(nextEditor,false);
     editPath=moved(editPath);selected=to??nextEditor??'/';opmBank=null;
-    if(copy&&['code','voice','sequence','sequenceBinary','fmTable'].includes(files.get(to)?.kind))open(to);else render();
+    if(copy&&['code','voice','sequence','sequenceBinary','fmTable','adpcmTable'].includes(files.get(to)?.kind))open(to);else render();
     writeDraft();
     report((copy?'Duplicated ':to?'Moved ':'Deleted ')+from);
   }
@@ -408,7 +462,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
   function undo(){
     const state=history.pop();if(!state)return;
     if(state.voices){revision++;stop();restoreSound(state);}else stopSong();
-    sequence=state.sequence;files=state.files;folders=state.folders;selected=state.selected;presetChannel=state.presetChannel;editPath=state.editPath;pending=state.pending;opmBank=null;
+    adpcm=state.adpcm;sequence=state.sequence;files=state.files;folders=state.folders;selected=state.selected;presetChannel=state.presetChannel;editPath=state.editPath;pending=state.pending;opmBank=null;
     useBank(state.activeBank);script(state.editor,false);render();persist();report('Undid file operation.');
   }
   el('romList').onchange=()=>{open(el('romList').value);persist();};
@@ -547,12 +601,13 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     for(const row of el('fileTree').querySelectorAll('[data-file-path]'))row.setAttribute('aria-current',String(row.dataset.filePath===path));
     updateButtons();},root:el('fileTree'),getFiles:()=>files,getFolders:()=>folders,selected:()=>selected,open,
     label:file=>file.kind==='bank'?undefined:file.name,create,change,undo,canUndo:()=>history.length>0,importFiles,report});
-  function refreshAlgorithmExample(docs){
-    const path='/examples/opm-algorithms.js';
-    const current=defaults.get(path);
-    const previous=current.replace(/const envelope = Object\.freeze\((\{[^\n]+\})\);/,'const envelope = $1;');
-    const file=docs.get(path);
-    if(file?.kind==='code' && file.text===previous)docs.set(path,{...file,text:current});
+  function refreshCodeExamples(docs){
+    for(const path of ['/examples/opm-algorithms.js','/examples/sequence-switch.js']){
+      const file=docs.get(path),current=defaults.get(path);
+      if(file?.kind!=='code'||!current)continue;
+      const previous=current.replace(/const (envelope|options) = Object\.freeze\((\{[^\n]+\})\);/,'const $1 = $2;');
+      if(file.text===previous)docs.set(path,{...file,text:current});
+    }
   }
   // Only migrate untouched starter scores restored from local storage.
   function refreshBendExample(){
@@ -572,32 +627,28 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     }
   }
   function addFmTables(docs) {
-    for(const version of revisions) {
-      if([...docs.values()].some(f=>f.kind==='fmTable' && f.version===version))continue;
-      const folder='/fm-tables/v'+version;
-      if(docs.has('/fm-tables')||docs.has(folder))continue;
-      for(const mode of ['sine-pair','vibrato','tremolo']) {
-        const path=folder+'/'+mode+(version==='4.25'?'.json':'.bin');
-        if(docs.has(path))continue;
-        const bytes=mode==='sine-pair'?demoFmBank(version).slice():demoLfoBank(version,mode);
-        if(version==='4.25')docs.set(path,{kind:'fmTable',version,refs:expandFm(docs,path,bytes)});
-        else docs.set(path,{kind:'fmTable',version,bytes,example:true});
-      }
+    if(docs.has('/fm-tables')||[...docs.values()].some(f=>f.kind==='fmTable'&&f.refs))return;
+    for(const mode of ['sine-pair','vibrato','tremolo']) {
+      const path='/fm-tables/'+mode+'.json';
+      if(docs.has(path))continue;
+      const bytes=mode==='sine-pair'?demoFmBank('4.25'):demoLfoBank('4.25',mode);
+      docs.set(path,{kind:'fmTable',version:'shared',refs:expandFm(docs,path,bytes)});
     }
   }
   function factory(code=defaults) {
     const docs=new Map([...code].map(([path,text])=>[path,{kind:'code',text}]));
-    refreshAlgorithmExample(docs);
+    refreshCodeExamples(docs);
     addSequences(docs,[]);
     addFmTables(docs);
     initialVoices.forEach((_,ch)=>docs.set('/'+voicePath(ch),{kind:'channel',ch}));
     docs.set(defaultPath,{kind:'bank',...defaultBank});
     docs.set('/banks/1_sample.rom',createSampleBank());
     docs.set('/banks/99_empty.rom',{kind:'bank',name:'99_empty.rom',names:[''],bytes:new Uint8Array(0x400),voiceSamples:[0,1,2,3]});
-    return {docs,dirs:[],active:defaultPath,voices:initialVoices,lfo:initial.lfo,noise:initial.noise};
+    return {docs,adpcm:addAdpcmFiles(docs),dirs:[],active:defaultPath,voices:initialVoices,lfo:initial.lfo,noise:initial.noise};
   }
   function replace(project) {
     remember(soundState());revision++;resetCreator();stop();files=project.docs;folders=project.dirs;editor=files.has(entry)?entry:items('code')[0]?.[0]??null;selected=editor??'/';editPath=opmBank=presetChannel=null;pending.clear();
+    adpcm=project.adpcm;
     sequence=project.sequence??'/sequences/duet.seq';
     project.voices.forEach((v,i)=>applyVoice(i,v));
     inspector.invoke('setLFO',[project.lfo]);inspector.invoke('setNoise',[project.noise]);
@@ -618,6 +669,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
         case 'bank':record.names=v.names;record.name=v.name;record.voiceSamples=v.voiceSamples;data=v.bytes;break;
         case 'song':record.bankPaths=v.bankPaths;record.name=v.name;data=v.raw;break;
         case 'opm':data=v.source;break;
+        case 'adpcmTable':data=encodeAdpcmMap(v.bytes);break;
         case 'fmTable':
           record.version=v.version;
           if(v.refs&&!v.bytes){
@@ -631,7 +683,7 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
       }
       entries.push({path,type:typeof data==='string'?'text':'binary',data});records.push(record);
     }
-    const cps1={version:2,sequence,sequenceVersion:1,fmTablesVersion:1,records,active:activeBank,voices:state.channels.map((_,i)=>currentVoice(i)),lfo:state.lfo,noise:state.noise};
+    const cps1={version:2,adpcm,sequence,sequenceVersion:1,fmTablesVersion:1,records,active:activeBank,voices:state.channels.map((_,i)=>currentVoice(i)),lfo:state.lfo,noise:state.noise};
     return createPlaygroundCassetteZip(entries,{directories:folders,metadata:{cps1}});
   }
   function presetZip(){
@@ -714,13 +766,14 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
             if(!Number.isInteger(r.ch)||r.ch<0||r.ch>7)throw Error('Invalid channel.');
             value={ch:r.ch};break;
           case 'voice':value={voice:validateVoice(JSON.parse(decode(bytes)),validator)};break;
+          case 'adpcmTable':value={bytes:decodeAdpcmMap(decode(bytes))};break;
           case 'fmTable': {
-            if(!revisions.includes(r.version))throw Error('Unknown FM table driver');
             if(r.mappingVersion===1){
-              if(r.version!=='4.25')throw Error('Invalid mapped FM table driver.');
+              if(!['shared','4.25'].includes(r.version))throw Error('Invalid mapped FM table driver.');
               value={version:r.version,refs:parseMap(decode(bytes),checkPath)};
               break;
             }
+            if(!revisions.includes(r.version))throw Error('Unknown FM table driver');
             if(['3.50','4.25'].includes(r.version))readFm425Table(bytes);
             else readFm32Table(bytes);
             value={version:r.version,example:!!r.example,bytes};
@@ -778,9 +831,13 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     if(!m.sequenceVersion)addSequences(docs,dirs);
     if(!m.fmTablesVersion)addFmTables(docs);
     expandLegacy(docs,dirs);
+    const selection=m.adpcm??addAdpcmFiles(docs,dirs);
+    for(const [key,kind] of [['rom','bank'],['table','adpcmTable']]){
+      if(selection[key]!==''&&docs.get(selection[key])?.kind!==kind)throw Error('Missing ADPCM '+key+'.');
+    }
     createVirtualFileSystem().replace(Array.from(docs.keys(),path=>({path,data:''})),dirs);
     validator.invoke('setLFO',[m.lfo]);validator.invoke('setNoise',[m.noise]);
-    return {docs,dirs,active,voices,sequence:m.sequence,lfo:m.lfo,noise:m.noise};
+    return {docs,dirs,active,voices,adpcm:selection,sequence:m.sequence,lfo:m.lfo,noise:m.noise};
   }
   async function importCassette(file){
     const epoch=revision;
@@ -807,22 +864,23 @@ export function setupFiles({showSnippet,sequencer,sequences,onBanksChanged,reset
     if(files.has('/examples'))return;
     for(const path of newExamples.slice(from))if(!occupied(path))files.set(path,{kind:'code',text:defaults.get(path)});
   }
-  files=start.docs;folders=start.dirs;activeBank=start.active;script(entry,false);render();
+  adpcm=start.adpcm;files=start.docs;folders=start.dirs;activeBank=start.active;script(entry,false);render();
   if(!draft){addLiveExamples();render();}
   if(draft?.files instanceof Map){
     files=draft.files;folders=draft.folders;selected=draft.selected;editPath=draft.editPath;presetChannel=draft.presetChannel;
     if(!draft.starterBanksVersion && files.get('/banks/0.rom')?.kind==='bank'){
-      for(const [path,file] of start.docs)if(file.kind==='bank' && !occupied(path))files.set(path,file);
+      for(const [path,file] of start.docs)if(file.kind==='bank' && path!==start.adpcm.rom && !occupied(path))files.set(path,file);
     }
     if(!draft.liveExamplesVersion)addLiveExamples();
     else if(draft.liveExamplesVersion===1)addLiveExamples(2);
     else if(draft.liveExamplesVersion===2)addLiveExamples(3);
     if(!draft.fmTablesVersion)addFmTables(files);
     expandLegacy(files,folders);
+    adpcm=draft.adpcm??addAdpcmFiles(files,folders);
     if(!draft.sequenceVersion)addSequences(files,folders);
     sequence=draft.sequence??'/sequences/duet.seq';
     pending=draft.pending??new Map();restoreSound(draft);
-    refreshAlgorithmExample(files);
+    refreshCodeExamples(files);
     refreshBendExample();
     useBank(draft.activeBank);script(draft.editor,false);el('cassetteName').textContent=draft.name;render();
   }

@@ -101,7 +101,7 @@ header::after {margin-left:0}
 #workbench #keyboardPanel {background:var(--blue);border-color:#15316b;border-bottom:4px solid #e6af26}
 #performanceTabs {grid-row:3}
 [data-mode=synth] #workbench :is(#code,#keyboardPanel,#sequence) {grid-row:4}
-[data-mode=code] #editor {height:clamp(18rem,45vh,40rem)}
+:is([data-mode=code],[data-mode=sequencer]) #editor {height:clamp(18rem,45vh,40rem)}
 @media(max-width:480px) {.workspace-actions {margin-left:0}}
 :is([data-mode=code],[data-mode=sequencer]) #sourceTabs {position:sticky;top:0;z-index:2;background:#e7d7b8}
 
@@ -410,7 +410,6 @@ main:has(#referenceSong:not([hidden])) .output canvas {height:48px;margin:.25rem
 #seqPcmMonitor th:last-child {width:21ch}
 #seqWrites table {min-width:32rem}
 #seqWrites th:not(:last-child) {width:8ch}
-#seqEvents {height:clamp(8rem,20vh,12rem)}
 #seqTrace {min-width:43rem;overflow-wrap:anywhere}
 #seqTrace th:nth-child(-n+3) {width:7ch}
 #seqTrace th:nth-child(4) {width:23%}
@@ -485,10 +484,15 @@ main:has(#referenceSong:not([hidden])) .output canvas {height:48px;margin:.25rem
 
 #fmDriver, #seqFmGenerate {margin:.3rem 0;font-size:.86rem}
 #seqFmEditor label.bar {display:grid;grid-template-columns:6rem minmax(0,1fr);max-width:40rem;margin:.25rem 0}
-#seqFmEditor select {width:100%;min-width:0}
+#seqFmEditor select {width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis}
 #fmDriver:not([open]) {display:inline-block;margin:0 0 0 .45rem;vertical-align:middle}
 #fmDriver summary,#seqFmGenerate summary {cursor:pointer;color:var(--deep-green);font-weight:600}
 @media(max-width:600px) {
   #fmPresetField {max-width:calc(100% - 7rem)}
   #fmDriver summary {font-size:.77rem}
 }
+
+#seqAudition {margin-top:.6rem}
+#seqAudition summary {cursor:pointer;font-weight:600;color:var(--deep-green)}
+#seqOkiBank:not([hidden]) {display:flex;flex-wrap:wrap;gap:.35rem;align-items:center;min-width:0}
+#seqSamples :is(label,select) {max-width:100%}

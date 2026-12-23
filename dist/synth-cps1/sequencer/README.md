@@ -18,21 +18,21 @@ All versions use the selected OKI sample bank for the actual ADPCM data.
 
 ### Sequencer tabs
 
-- **Code** — choose a sequence, edit it, play it or step through it. Open Track or Register here to follow execution.
-- **FM Table** — choose the FM bank. In V4.25 assign a preset path to each INSTR.
+- **Code** — choose a sequence, edit it, play it or step through it. Open Track, Register or Events here to follow execution.
+- **FM Table** — assign a preset path to each INSTR. Switching between all five drivers keeps the selected JSON table and its numbers.
 - **ADPCM Table** — choose a sample ROM and see which OKI commands trigger each waveform. Configure driver slots, audition voices and effects here.
 
 Switching tabs preserves the playback position. Changing a table, sample bank or driver slot mode resets playback.
 
-### Generate an FM table from presets (V4.25)
+### Generate an FM table from presets
 
 In **FM Table**, open **Generate from folder…** and choose **Generate FM table**. The default folder is `/presets/` with **Include subfolders** enabled. Choose a child folder to limit the search, or clear the checkbox for that folder's immediate files only.
 
-The generated `/fm-tables/v4.25/presets.json` assigns INSTR numbers from 0 in numeric-aware path order. Each FM JSON file contributes one entry. Each OPM file contributes one entry per voice in file order, with a zero-based index. The cassette stores these references. For example:
+The generated `/fm-tables/presets.json` assigns INSTR numbers from 0 in numeric-aware path order. Each FM JSON file contributes one entry. Each OPM file contributes one entry per voice in file order, with a zero-based index. The cassette stores these references. For example:
 
 ```json
 {
-  "driver": "4.25",
+  "driver": "shared",
   "instruments": {
     "0": "/presets/ch1.fm.json",
     "1": {"path": "/presets/brass/voices.opm", "index": 0}
@@ -42,9 +42,22 @@ The generated `/fm-tables/v4.25/presets.json` assigns INSTR numbers from 0 in nu
 
 Change an INSTR dropdown to replace its assignment. **Add missing presets** appends new paths or OPM indices without renumbering earlier entries. **Generate FM table** always creates a separate file. The maximum is 128 entries. If a preset is missing, reassign that row before playing. Stop and restart playback to pick up edits to the linked voices. OPM entries load their shared LFO settings. V4.25 controls pan through the track.
 
-### Edit V4.25 presets
+### How the shared map plays
 
-**FM Table** assigns a preset path to each INSTR. The example tables are `sine-pair.json`, `vibrato.json` and `tremolo.json`. Choose a file in **Files → presets → v4.25** to edit its sound in **YM2151 → Voice**. Open **CPS1 V4.25** to edit the transpose, LFO settings and operator level corrections.
+The sequencer resolves preset paths when preparing playback. Older V4.25 JSON maps work in all five drivers at their existing paths. Raw binary tables remain tied to their original revision. Switching away from a raw table selects an available table for the new revision. ADPCM selection is independent.
+
+| Driver | Bytes per INSTR | How the driver uses the preset |
+| --- | ---: | --- |
+| V2 | 32 | YM2151 TL after MUL. Track controls routing. The LFO enable flag is independent of rate. |
+| V3.5 | 40 | Transpose and operator corrections. Enable V3.5 falling scale to reverse the key scaling curve. |
+| V4.25 | 40 | Transpose and operator corrections with V4.25 key scaling and bias. |
+| V5, V5.02 | 32 | YM2151 TL at the end. Preset pan initializes routing. V5.x fixed TL excludes the operator from volume adjustment. LFO rate 0 disables loading and reset. |
+
+The same preset can produce different levels across drivers. The 32-byte layouts omit per-instrument transpose and the four TL correction fields. The V2 loader ignores Reset on key.
+
+### Edit FM presets
+
+**FM Table** assigns a preset path to each INSTR. The example tables are `sine-pair.json`, `vibrato.json` and `tremolo.json`. Choose a file in **Files → presets → sequence** to edit its sound in **YM2151 → Voice**. Open **CPS1 FM driver** to edit the transpose, LFO settings and operator level corrections.
 
 Check **Edit target** before editing. With **Setting → Save FM edits to CH1–CH8 presets only** enabled, edits go to the active channel. Disable this option to edit the named preset directly, or assign the edited channel file to an INSTR.
 
@@ -60,15 +73,17 @@ Older presets still load. When copying them into V4.25, transpose and level corr
 - **Load LFO** enables the shared hardware LFO writes and the channel sensitivities. **Reset on key** controls a separate write on non-legato attacks.
 - **Key** enables an operator at key-on. Parameter rows follow OP1 through OP4 even though the byte order is OP1, OP3, OP2, OP4.
 - **TL base**, **Key scale**, **TL offset** and **Bias weight** are inputs to the driver's NOTE calculation. Carrier levels also depend on volume. The final TL appears in Register.
-- The reader treats a record with bytes 0, 1, 4 and 5 all zero as the end of the table. The sequencer reports the INSTR number and path if a preset would produce this marker.
+- The 40-byte reader treats a record with bytes 0, 1, 4 and 5 all zero as the end of the table. The sequencer reports the INSTR number and path if a preset would produce this marker.
 
 ### Find an ADPCM sample
 
 Open **ADPCM Table** and choose **Sample ROM**. Each row shows a sample ID, its name when available and the waveform decoded from that ROM.
 
 - **V2 and V3.5** — write the displayed `INSTR` and trigger it with a `NOTE`. ID 0 is outside the supported range.
-- **V4.25** — choose an ID beside an `INSTR`, or use **+ INSTR** to assign an unused sample to the next number. For example, change INSTR 1 from ID 11 to ID 2 in the Duet bank and play bass-and-drums.seq. The kick changes to a closed hat. Empty entries indicate missing data in the selected ROM. Edits affect the sequence and reuse the original ROM. **Download mapping** saves the working mapping separately for **Load binary…**. Cassette export does not include the mapping.
+- **V4.25** — choose an ID beside an `INSTR`, or use **+ INSTR** to assign an unused sample to the next number. For example, change INSTR 1 from ID 11 to ID 2 in `/banks/duet.rom` and play bass-and-drums.seq. The kick changes to a closed hat. Empty entries indicate missing data in the selected ROM. Edits affect the sequence and reuse the original ROM. The default mapping is `/adpcm-tables/duet.json`. Duplicate it in Files to keep a separate version, or choose **None** and use **+ INSTR** to start a new table. **Import .bin…** creates a JSON table and **Export .bin** writes the binary records, retaining extra flags and padding.
 - **V5 and V5.02** — each example assumes the octave toggle starts off. For IDs 96–127, switch it on once. Toggle it off again before using the lower range. The second NOTE operand is a duration code.
+
+Cassette export saves the selected ROM and mapping paths along with the files. Open **Audition & channel priority** for driver slots, audition voice, attenuation and effect tests.
 
 ### Inspect a sequence binary
 
@@ -151,7 +166,9 @@ await seq.play();
 
 ### Magic Sword 3.50 operator levels
 
-Choose driver 3.50 and `/fm-tables/v3.50/sine-pair.bin`. Step through the
+Choose driver 3.50 and `/fm-tables/sine-pair.json`. For this exercise, edit
+`/presets/sequence/sine-pair/0.fm.json` directly and set OP1 Bias weight to 7.
+Step through the
 two attacks and compare register $60. The same pitch and patch give
 TL 35 then 8. Lower TL means louder output.
 
@@ -173,8 +190,7 @@ A MASTER_VOL command affects subsequent carrier levels across the tracks
 of this score. See [the measured offsets](VERIFICATION.md#magic-sword-350-master-volume).
 The preview runs one score at a time.
 
-The 3.50 demo adds a bias weight to the audible carrier. Load a raw
-40-byte-per-instrument table to inspect other weights. See the
+Restore OP1 Bias weight to 0 afterwards. The edit is shared with V4.25. See the
 [Z80 comparison](VERIFICATION.md#magic-sword-350-attack-levels).
 
 ### SF2CE 4.25 operator levels
@@ -214,7 +230,7 @@ See [driver checks](VERIFICATION.md#upper-control-tables-in-350-500-and-502).
 ### OKI music in 5.00 and 5.02
 
 Choose **5.00** or **5.02**, enable **Driver slots** and keep the
-**Duet (example)** sample bank. Try the kick (phrase 11) on two slots.
+`/banks/duet.rom` sample bank. Try the kick (phrase 11) on two slots.
 
 ```text
 TRACK OKI1
@@ -624,7 +640,7 @@ Try these scores with V4.25 and the example banks.
 - [bass-and-drums.seq](bass-and-drums.seq) runs two loops together, alternating kick and snare using INSTR.
 - [fm-bend.seq](fm-bend.seq) holds one note and changes KC/KF with BEND. It sets VOL 127 explicitly because the 5.00 and 5.02 profiles start FM tracks at zero volume.
 
-In **Synth**, choose **Sequencer** between Keyboard and Code to keep chip controls above the score. In **Code**, it is beside the JavaScript tab. The dedicated **Sequencer** workspace puts the score first and keeps the chips and Keyboard in the same tab row. All three share the draft, audition and playhead. A held note can continue sounding when switching tabs. Use Stop to silence it.
+In **Synth**, choose **Sequencer** between Keyboard and Code to keep chip controls above the score. In **Code**, it is beside the JavaScript tab. The dedicated **Sequencer** workspace puts the score first and places the JavaScript **Code** tab immediately after **Keyboard**. Open it to edit scripts without switching workspace modes. All three share the draft, audition and playhead. A held note can continue sounding when switching tabs. Use Stop to silence it.
 
 Choose **Editor** to write a score, **Disassembly** for the linear instruction listing after the song header, or **Hex** for the full assembled bytes. Both views work before playback. Selecting a source line in the trace or register history returns to Editor.
 
@@ -656,9 +672,9 @@ Step instruction shows the score PC, consumed bytes and preview events. Step tic
 
 ## Inspect an OKI phrase
 
-At tick 3 of the duet, OKI1 reads `INSTR 1` and `NOTE 12, 1`. In 2.00 and 3.50 the selected instrument gives phrase 1. In 4.25 the selected program indexes a four-byte instrument record. The built-in **Duet (example)** table maps instrument 1 to phrase 11. In 5.00 and 5.02 the packed note selects the phrase: note code minus one plus the octave offset gives 11. The trace displays `Phrase $0B · Select $8B` for these last three setups.
+At tick 3 of the duet, OKI1 reads `INSTR 1` and `NOTE 12, 1`. In 2.00 and 3.50 the selected instrument gives phrase 1. In 4.25 the selected program indexes a four-byte instrument record. The built-in `/banks/duet.rom` table maps instrument 1 to phrase 11. In 5.00 and 5.02 the packed note selects the phrase: note code minus one plus the octave offset gives 11. The trace displays `Phrase $0B · Select $8B` for these last three setups.
 
-In the Sequencer, choose **OKI audition voice** and **Attenuation** before stepping a NOTE. The defaults are voice 1 and attenuation code 1. With voice 2 and code 4, tick 3 sends `$8B $24` to a dedicated MSM6295 on the PCM mixer bus. The demo ROM supplies snare (1), closed hat (2), arcade hit (3) and kick (11). Select a ROM from **OKI sample bank** to use a bank from Files at the same hardware phrase numbers. The initial **Duet (example)** bank is independent of the Synth bank. Changing banks rewinds Step and stops the audition. Missing entries show **Phrase 11 · Empty** for phrase 11 and send no start request. **Stop selected voice** addresses just the selected hardware voice. Changing the selection affects subsequent notes. These manual settings apply with **Driver slots** off.
+In the Sequencer, choose **OKI audition voice** and **Attenuation** before stepping a NOTE. The defaults are voice 1 and attenuation code 1. With voice 2 and code 4, tick 3 sends `$8B $24` to a dedicated MSM6295 on the PCM mixer bus. The demo ROM supplies snare (1), closed hat (2), arcade hit (3) and kick (11). Select a ROM from **OKI sample bank** to use a bank from Files at the same hardware phrase numbers. The initial `/banks/duet.rom` bank is independent of the Synth bank. Changing banks rewinds Step and stops the audition. Missing entries show **Phrase 11 · Empty** for phrase 11 and send no start request. **Stop selected voice** addresses just the selected hardware voice. Changing the selection affects subsequent notes. These manual settings apply with **Driver slots** off.
 
 For 4.25 use **OKI instrument table → Load binary…** to open a raw table starting at its first record. The table lives in the driver program image; the separate OKI sample ROM supplies the waveform. The filename identifies the active table. Choose **None** to inspect an unresolved instrument. Choosing a table rewinds the score. Imported tables stay in the page session. In JavaScript pass the bytes as `okiInstrumentTable` to `Cps1Score.fromBinary` or the score constructor. The programmatic default has no table.
 
@@ -948,7 +964,7 @@ Press **Step instruction** three times. FM1 now has octave 2 and master operand 
 
 ### Inspect playback
 
-Select **Track** or **Register** beside **Hex** to inspect playback in the editor area. Select a line in Register to return to the source or binary disassembly. During playback or stepping, open the **YM2151** or **MSM6295** chip tab in Sequencer mode. In Synth mode, leave Sequencer selected below the chip. The score view is read-only. Stop restores the Synth display without replacing presets or sample banks.
+Select **Track**, **Register** or **Events** beside **Hex** to inspect playback in the editor area. **Events** shows the latest step, including instructions that produced no chip writes and the reasons why. Each step replaces the rows, so a quiet tick can leave an empty table. **Register** retains the last 64 write events. Select a line in either view to return to the source or binary disassembly. During playback or stepping, open the **YM2151** or **MSM6295** chip tab in Sequencer mode. In Synth mode, leave Sequencer selected below the chip. The score view is read-only. Stop restores the Synth display without replacing presets or sample banks.
 
 After Pause, select an FM channel that has received a key-on and play the computer keyboard. On MSM6295, F/G/H/J audition the last samples on voices 1–4. The preview has separate chip state and starts the sample from the beginning. Pause freezes audio rendering. While paused, **Step tick** applies one logical tick of commands with the audio cursors frozen. Resume starts rendering from that state.
 

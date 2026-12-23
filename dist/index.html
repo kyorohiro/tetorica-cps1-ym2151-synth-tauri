@@ -107,7 +107,7 @@ main[aria-busy="true"] {visibility:hidden}
 <details><summary>Channel registers</summary><div class="seq-monitor" id="seqFmMonitor">
 <small id="seqLfo"></small>
 <table aria-label="YM2151 · FM channels"><thead><tr><th>CH</th><th>Gate</th><th>INSTR</th><th>KC / KF</th><th>VOL</th><th>Pan</th><th>Alg</th><th>PMS / AMS</th><th>AM · OP</th><th>TL · OP1 / 2 / 3 / 4</th></tr></thead><tbody></tbody></table></div>
-</details></div><details id="fmDriver"><summary>CPS1 V4.25</summary></details><label id="fmPresetField">Preset <select id="fmPreset" aria-label="Load YM2151 preset"></select></label><label id="showAllFmField"><input id="showAllFm" type="checkbox"> Show all</label><div id="fmOverview" hidden></div><div id="songVoice" hidden><label>Copy to <select id="songTarget"></select></label><button id="useSongVoice">Use voice</button></div></section>
+</details></div><details id="fmDriver"><summary>CPS1 FM driver</summary></details><label id="fmPresetField">Preset <select id="fmPreset" aria-label="Load YM2151 preset"></select></label><label id="showAllFmField"><input id="showAllFm" type="checkbox"> Show all</label><div id="fmOverview" hidden></div><div id="songVoice" hidden><label>Copy to <select id="songTarget"></select></label><button id="useSongVoice">Use voice</button></div></section>
 <section id="pcm" hidden><div id="seqPcmView" hidden><span class="seqChipLabel"></span>
 <div class="seq-monitor" id="seqPcmMonitor">
 <table aria-label="MSM6295 · ADPCM voices"><thead><tr><th>Voice</th><th>State</th><th>Phrase</th><th>Attenuation</th><th>Position / samples</th></tr></thead><tbody></tbody></table></div>
@@ -155,9 +155,12 @@ main[aria-busy="true"] {visibility:hidden}
 <div id="seqFmEditor"></div>
 </div>
 <div id="seqSamples" hidden>
-<div class="bar"><label>Sample ROM <select id="seqSampleBank"><option value="">Duet (example)</option></select></label>
-<label id="seqOkiBank">INSTR mapping <select id="seqOkiTable"><option value="duet">Duet (example)</option><option value="none">None</option><option value="load">Load binary…</option></select></label><button id="seqSaveMapping" hidden>Download mapping</button><input hidden type="file" id="seqOkiFile">
-</div>
+<div class="bar"><label>Sample ROM <select id="seqSampleBank"></select></label>
+<span id="seqOkiBank"><label>INSTR mapping <select id="seqOkiTable"></select></label>
+<button id="seqOkiImport">Import .bin…</button><button id="seqSaveMapping" hidden>Export .bin</button><input hidden type="file" id="seqOkiFile"></span></div>
+<output id="seqAdpcmStatus" role="status"></output>
+<div id="seqAdpcmRows"></div>
+<details id="seqAudition"><summary>Audition &amp; channel priority</summary>
 <div class="bar"><label id="seqDriverChoice"><input type="checkbox" id="seqDriverOki"> Driver slots</label>
 <label><span id="seqVoiceLabel">OKI audition voice</span> <select id="seqOkiVoice"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
 <label><span id="seqAttLabel">Attenuation</span> <select id="seqOkiAtt"></select></label><button id="seqOkiStop">Stop selected voice</button>
@@ -172,7 +175,7 @@ main[aria-busy="true"] {visibility:hidden}
 <button id="seqTriggerSong" disabled>Trigger sequence</button></span>
 <small id="seqOwners"></small></span>
 </div>
-<div id="seqAdpcmRows"></div>
+</details>
 </div>
 <div id="seqCode">
 <div class="bar"><select id="seqFile" aria-label="Sequence file"></select><button data-tree-action="sequence" aria-label="New sequence" title="New sequence…">+</button><span hidden><select id="seqVersion"><option>2.00</option><option>3.50</option><option selected>4.25</option><option>5.00</option><option>5.02</option></select></span>
@@ -183,7 +186,7 @@ main[aria-busy="true"] {visibility:hidden}
 <span id="seqFadeState" title="Driver attenuation for subsequent notes. Higher values are quieter."></span>
 </div>
 <div class="reference-bar"><div class="voice-tabs bar" id="seqViews" aria-label="Sequence view" role="group">
-<button aria-controls="seqSource" aria-pressed="true">Editor</button><button aria-controls="seqListing" aria-pressed="false">Disassembly</button><button aria-controls="seqHex" aria-pressed="false">Hex</button><button aria-controls="seqTracks" aria-pressed="false">Track</button><button aria-controls="seqWrites" aria-pressed="false">Register</button></div><button id="seqRefToggle" aria-expanded="false" aria-controls="seqRef">Reference</button></div>
+<button aria-controls="seqSource" aria-pressed="true">Editor</button><button aria-controls="seqListing" aria-pressed="false">Disassembly</button><button aria-controls="seqHex" aria-pressed="false">Hex</button><button aria-controls="seqTracks" aria-pressed="false">Track</button><button aria-controls="seqWrites" aria-pressed="false">Register</button><button aria-controls="seqEvents" aria-pressed="false">Events</button></div><button id="seqRefToggle" aria-expanded="false" aria-controls="seqRef">Reference</button></div>
 <div class="with-reference"><div class="editor-area"><div id="seqLocation" hidden><label>Follow <select id="seqFollow"></select></label> <span id="seqPc"></span> <small id="seqMapping"></small></div>
 <div id="seqSource"><textarea id="seqText" aria-label="Sequence source" spellcheck="false" disabled></textarea><div id="seqEditor" hidden></div></div>
 <pre hidden id="seqListing"></pre><div id="seqHex" hidden><pre></pre></div>
@@ -193,8 +196,8 @@ main[aria-busy="true"] {visibility:hidden}
 <dl id="seqFields"></dl><div id="seqSkipped"></div></details></div>
 <div class="seq-monitor" id="seqWrites" hidden>
 <table aria-label="Register writes · last 64 events"><thead><tr><th>Tick</th><th>Track</th><th>Line</th><th>YM2151 register ← value / MSM6295 bytes</th></tr></thead><tbody></tbody></table></div>
+<div id="seqEvents" hidden><table id="seqTrace"><caption>Events this step</caption><thead><tr><th>Track</th><th>PC</th><th>Line</th><th>Event</th><th>Bytes</th><th>Chip writes / reason</th></tr></thead><tbody></tbody></table></div>
 </div><aside class="ref-panel" id="seqRef" hidden></aside></div>
-<div id="seqEvents"><table id="seqTrace"><caption>Events this step</caption><thead><tr><th>Track</th><th>PC</th><th>Line</th><th>Event</th><th>Bytes</th><th>Chip writes / reason</th></tr></thead><tbody></tbody></table></div>
 </div>
 </section>
 <section id="code" hidden>

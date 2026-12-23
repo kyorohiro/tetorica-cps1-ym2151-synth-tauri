@@ -539,8 +539,8 @@ function changeMode(mode) {
     if (['fm','pcm'].includes(synthView.source)) lastCodeChip = synthView.source;
     $('sourceTabs').prepend(sequence);
     if (mode === 'code') $('sourceTabs').prepend(code);
-    else $('performanceTabs').append(code);
     $('sourceTabs').append(keyboard);
+    if (mode === 'sequencer') $('sourceTabs').append(code);
     codeView = mode === 'code' ? 'code' : 'sequence';
   }
   renderWorkspace();
@@ -550,7 +550,6 @@ $('synthMode').onclick = () => changeMode('synth');
 $('codeMode').onclick = () => changeMode('code');
 for (const tab of tabs) tab.onclick = () => {
   const id = tab.dataset.tab;
-  if (main.dataset.mode === 'sequencer' && id === 'code') return changeMode('code');
   if(id==='pcm' || id==='fm')lastCodeChip=id;
   if (main.dataset.mode !== 'synth') codeView=id;
   else if (tab.parentElement === $('performanceTabs')) synthView.performance = id;
@@ -1268,7 +1267,7 @@ const romCreator=setupSampleRomCreator({
     files.addBank(bank.bytes,bank.names,/\.rom$/i.test(name)?name:name+'.rom');
   }
 });
-files = setupFiles({showSnippet:setupReference($),sequencer,sequences,onBanksChanged:sequencer.setBanks,resetCreator:romCreator.reset,inspector,panel,keyMasks,loadPreset(voice){
+files = setupFiles({showSnippet:setupReference($),sequencer,sequences,resetCreator:romCreator.reset,inspector,panel,keyMasks,loadPreset(voice){
   if(seqView)return;
   const {keyMask=15,cps1,lfo,...patch}=voice;
   const ch=panel.getSelectedChannel();
